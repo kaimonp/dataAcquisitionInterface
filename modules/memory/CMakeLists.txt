@@ -38,7 +38,7 @@ target_include_directories(dai_memory
 target_link_libraries(dai_memory PUBLIC dai_common)
 
 add_executable(MemoryModuleTests tests/MemoryModuleTests.cpp)
-target_link_libraries(MemoryModuleTests PRIVATE dai_memory dai_test_target_layout)
+target_link_libraries(MemoryModuleTests PRIVATE dai_memory dai_test_support)
 add_dependencies(MemoryModuleTests TestTarget)
 
 add_test(NAME MemoryModuleTests COMMAND MemoryModuleTests)

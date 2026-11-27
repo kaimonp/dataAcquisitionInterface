@@ -7,8 +7,8 @@ library is assembled only after every module passes its tests.
 | Module | Status |
 |---|---|
 | A: Process Management (`modules/process`) | 19/19 tests pass; interfaces frozen |
-| B: Memory Region Inspection (`modules/memory`) | 18/18 tests pass; awaiting review |
-| C: Memory Acquisition | Not started |
+| B: Memory Region Inspection (`modules/memory`) | 18/18 tests pass |
+| C: Memory Acquisition (`modules/acquisition`) | 21/21 tests pass; awaiting review |
 | D: Data Interpretation | Not started |
 | E: Acquisition Scheduling | Not started |
 | F: Data Transport | Not started |
@@ -20,13 +20,16 @@ CMakeLists.txt            Root build (all modules)
 CMakePresets.json         VS2022 x64 presets
 common/                   dai_common: header-only Result<T>/Error + shared build settings
 testing/TestTarget/       Controlled process used by every module's tests
-  include/dai/testing/    TestTargetLayout.h: documented memory layout (expected results)
+  include/dai/testing/    TestTargetLayout.h: documented layout and values (expected results)
+                          TestHarness.h: shared test framework + TargetSession (tests only)
 modules/process/          Module A (see modules/process/README.md)
   include/dai/process/    Public headers
   src/                    Implementation + private Win32 helpers
   tests/                  ProcessModuleTests.exe
 modules/memory/           Module B (see modules/memory/README.md)
   tests/                  MemoryModuleTests.exe
+modules/acquisition/      Module C (see modules/acquisition/README.md)
+  tests/                  AcquisitionModuleTests.exe
 ```
 
 ## Visual Studio 2022 setup
@@ -67,7 +70,8 @@ cmake -S modules\process -B build\process -G "Visual Studio 17 2022" -A x64
 cmake --build build\process --config Debug
 build\process\bin\Debug\ProcessModuleTests.exe
 ```
-The same works for `modules\memory` (`MemoryModuleTests.exe`).
+The same works for `modules\memory` (`MemoryModuleTests.exe`) and
+`modules\acquisition` (`AcquisitionModuleTests.exe`).
 
 ### Settings applied to every target (via `dai_common`)
 C++17 (`/std:c++17`), `/permissive-`, `/W4`, `/utf-8`, `/Zc:__cplusplus`, and
@@ -125,7 +129,7 @@ exit; there are no timing races.
 
 Run `build\vs2022-x64\bin\Debug\MemoryModuleTests.exe` (same `--target` /
 `--filter` options). Expected: `18 tests run, 18 passed, 0 failed`.
-`ctest --preset debug` runs the tests for both modules.
+`ctest --preset debug` runs the tests for every module.
 
 ### How the expected results are made deterministic
 Each target-based test starts its own `TestTarget.exe --serve`, which:
@@ -133,7 +137,7 @@ Each target-based test starts its own `TestTarget.exe --serve`, which:
    with `VirtualAlloc`. The OS picks the addresses; nothing is hardcoded.
 2. Prints `REGION <name> <base> <pages>` for each block, then `READY`.
 3. Runs commands sent on stdin (`protect`, `commit`, `decommit`, `release`,
-   `exit`) and replies `OK`, or `ERR <win32-error> ...` on failure.
+   `write`, `query`, `exit`) and replies `OK`, or `ERR <win32-error> ...` on failure.
 
 The tests compare every field `VirtualQueryEx` reports with values computed
 from that header and the reported base addresses.
@@ -147,6 +151,12 @@ from that header and the reported base addresses.
 | `reserved` | 16 | reserve only | Reserved, protection 0, NotCommitted |
 | `mixed` | 8 | reserve, then commit pages 0-1 RW, 2-3 RO, 6-7 NOACCESS | 4 regions sharing one allocation base |
 | `dynamic` | 4 | commit `PAGE_READWRITE` | changed by the tests at run time |
+| `values` | 1 | commit `PAGE_READWRITE` | documented typed values (Module C) |
+
+Contents: `rw`, `dynamic` and the committed `mixed` pages hold `patternByte(seed, offset)`.
+`ro` is all zeros. `values` holds one value of every integer and float type, NaN, infinity,
+an unaligned uint32, a 64-element array and a uint32 in its last 4 bytes. The page after
+`values` is never mapped, so a read that crosses it is a deterministic partial read.
 
 | Test | Verifies | Expected |
 |---|---|---|
@@ -168,3 +178,33 @@ from that header and the reported base addresses.
 | Change.ReleaseBecomesFree | Release `ro` | Free, all attributes 0; enumerateAllocation gives InvalidAddress |
 | Reliability.RepeatedEnumerationStable | 25 full enumerations | Block regions identical each time; no handle leak |
 | Termination.ExitedProcess | Query after the target exits | ProcessTerminated from all three functions |
+
+## Module C test procedure
+
+Run `build\vs2022-x64\bin\Debug\AcquisitionModuleTests.exe`. Expected:
+`21 tests run, 21 passed, 0 failed`. Every feature is tested with both
+successful and deliberately invalid reads.
+
+| Test | Successful reads | Deliberately invalid reads |
+|---|---|---|
+| Config.Validation | Defaults; valid config accepted | 0 chunk / 0 max rejected; config unchanged |
+| Arguments.InvalidRequests | Read of a local value | Null/pseudo handle, size 0, null buffer, over limit, count 0, count overflow, above user space, kernel address, range crossing the top, null page |
+| Typed.Integers | u8 to i64 at documented offsets | Typed read from a no-access page |
+| Typed.FloatingPoint | float, double; NaN/inf returned by `read<T>` | `readFinite` rejects NaN and infinity; read from a reserved page |
+| Typed.UnalignedAndEnum | Unaligned uint32 at 0x41 and at 3 shifts; enum | n/a |
+| Typed.Array | 64-element array; single element | Array running off the end of the page gives PartialRead |
+| Typed.Validated | Predicates that pass | Predicate rejects; unreadable address gives a read error, not a validation failure |
+| Bytes.FullBlockAllChunkSizes | 64 KiB block with chunk sizes 64 KiB / 4 KiB / 1000 / 1 MiB; exact system-call counts | Block over `maxReadSize` rejected with 0 system calls |
+| Bytes.ReadSizesAndPageBoundaries | 45 offset/size pairs across page boundaries | 2 bytes crossing into unmapped memory |
+| Invalid.InaccessiblePages | Readable page in the same allocation | No-access, reserved, mixed no-access segment |
+| Invalid.FreeAndReleasedMemory | `ro` reads as zeros | Unmapped granule; `ro` after release |
+| Invalid.GuardPageNotTouched | Target confirms the guard flag is intact | Guard page reads fail |
+| Partial.StrictReadFails | 4 bytes inside the page | 8 bytes crossing the page end: PartialRead names the first unreadable byte |
+| Partial.LenientTail | Complete lenient read | 4 of 8 bytes, range {4,4}, zero fill |
+| Partial.MixedSpan | Readable pages match the pattern (3 chunk sizes) | Reserved + no-access pages merged into one range; unaligned boundary |
+| Partial.HoleInMiddle | Reads avoiding the hole; restored block | No-access page in the middle: exact range; strict read fails |
+| Repeated.ObservesTargetChanges | Value changed by the target is read | Target refuses to write a read-only block |
+| Repeated.ReliableUnderLoad | 3000 reads identical; exact statistics; no handle leak | 1000 reads that must fail every time |
+| Access.HandleWithoutVmRead | Full handle; VM_READ-only handle | Query-only handle gives AccessDenied (error 5) |
+| Termination.ReadAfterExit | Read before exit | Typed, lenient and array reads give ProcessTerminated |
+| Statistics.ExactCounts | Exact counters for a scripted mix of reads | Reset clears counters and lastError |

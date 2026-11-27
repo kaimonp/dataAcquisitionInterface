@@ -33,6 +33,10 @@ enum class ErrorCode : std::uint32_t {
     // Added for Module B (memory region inspection).
     InvalidAddress,        // Address lies outside the target's user-mode address space or allocation.
     LimitExceeded,         // A configured safety limit (e.g. maximum region count) was reached.
+    // Added for Module C (memory acquisition).
+    MemoryInaccessible,    // No byte of the requested range could be read.
+    PartialRead,           // Only part of the requested range could be read.
+    ValidationFailed,      // Bytes were read but the value failed a validation check.
 };
 
 constexpr const char* toString(ErrorCode code) noexcept {
@@ -49,6 +53,9 @@ constexpr const char* toString(ErrorCode code) noexcept {
     case ErrorCode::SystemError: return "SystemError";
     case ErrorCode::InvalidAddress: return "InvalidAddress";
     case ErrorCode::LimitExceeded: return "LimitExceeded";
+    case ErrorCode::MemoryInaccessible: return "MemoryInaccessible";
+    case ErrorCode::PartialRead: return "PartialRead";
+    case ErrorCode::ValidationFailed: return "ValidationFailed";
     }
     return "Unknown";
 }
