@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.21)
+project(DataAcquisitionInterface LANGUAGES CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "DataAcquisitionInterface targets Windows only.")
+endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "DataAcquisitionInterface targets x64 only. Configure with -A x64.")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Put every executable in one folder so tests find TestTarget.exe next to themselves.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+enable_testing()
+
+add_subdirectory(common)
+add_subdirectory(testing/TestTarget)
+add_subdirectory(modules/process)
+add_subdirectory(modules/memory)

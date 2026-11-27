@@ -1,0 +1,23 @@
+# dai_common: header-only shared types (Result<T>, Error) plus the Windows and
+# compiler settings every DAI target uses. Linking it is the only cross-module
+# dependency a module has.
+cmake_minimum_required(VERSION 3.21)
+
+add_library(dai_common INTERFACE)
+add_library(dai::common ALIAS dai_common)
+
+target_include_directories(dai_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(dai_common INTERFACE cxx_std_17)
+
+target_compile_definitions(dai_common INTERFACE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+    _WIN32_WINNT=0x0A00        # Windows 10
+    NTDDI_VERSION=0x0A000004   # Windows 10 1709 (needed for IsWow64Process2)
+)
+
+if(MSVC)
+    target_compile_options(dai_common INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+endif()
