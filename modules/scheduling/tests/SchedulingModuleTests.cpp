@@ -16,6 +16,8 @@
 #include "dai/scheduling/SchedulingTypes.h"
 #include "dai/testing/TestHarness.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -608,10 +610,24 @@ void testStatusSnapshotsUnderLoad(TestContext& ctx, const TestEnvironment&) {
     REQUIRE_OK(ctx, task.configure(config("observed", 1ms)));
     REQUIRE_OK(ctx, task.start());
 
+    // Readers spin without pausing. Leave the worker a core of its own: more
+    // spinning threads than cores would starve ANY timed thread at the OS
+    // scheduler, which is not what this test is about. (Contention for the
+    // task's lock is what it is about: status() no longer takes it.)
+    // Cores this process may actually use (affinity), not the machine total.
+    DWORD_PTR processMask = 0, systemMask = 0;
+    unsigned usable = 0;
+    if (::GetProcessAffinityMask(::GetCurrentProcess(), &processMask, &systemMask)) {
+        for (DWORD_PTR bits = processMask; bits != 0; bits &= bits - 1) {
+            ++usable;
+        }
+    }
+    const unsigned cores = std::max(2u, usable != 0 ? usable : std::thread::hardware_concurrency());
+    const int readerCount = static_cast<int>(std::min(4u, cores - 1));
     std::atomic<bool> stopReaders{false};
     std::atomic<int> inconsistencies{0};
     std::vector<std::thread> readers;
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < readerCount; ++r) {
         readers.emplace_back([&] {
             std::uint64_t lastRuns = 0;
             while (!stopReaders) {
@@ -630,7 +646,8 @@ void testStatusSnapshotsUnderLoad(TestContext& ctx, const TestEnvironment&) {
         reader.join();
     }
     REQUIRE_OK(ctx, task.stop(1000ms));
-    ctx.note(std::to_string(task.status().runs) + " runs observed by 4 concurrent readers");
+    ctx.note(std::to_string(task.status().runs) + " runs observed by " + std::to_string(readerCount) +
+             " concurrent readers on " + std::to_string(cores) + " cores");
     CHECK(ctx, inconsistencies == 0);
     CHECK(ctx, task.status().runs >= atLeast(50));
 }

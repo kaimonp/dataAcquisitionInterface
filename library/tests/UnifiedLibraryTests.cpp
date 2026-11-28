@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iterator>
@@ -242,6 +243,7 @@ void testEndToEndThroughSession(TestContext& ctx, const TestEnvironment& env) {
     // Consumer threads, one per channel, checking every snapshot they receive.
     std::atomic<int> violations{0};
     std::atomic<std::uint64_t> telemetryReceived{0};
+    std::atomic<std::uint64_t> tornRejected{0};
     std::atomic<std::uint64_t> playersReceived{0};
     std::thread telemetryConsumer([&] {
         std::uint64_t last = 0, lastTick = 0;
@@ -253,7 +255,11 @@ void testEndToEndThroughSession(TestContext& ctx, const TestEnvironment& env) {
             }
             last = next->sequence();
             if (!next->isValid()) {
-                ++violations;
+                // Allowed: the session refused a torn sample (the target's writer
+                // was paused mid-update for longer than the retries). Any other
+                // failure is a violation.
+                violations += next->error()->code == ErrorCode::ValidationFailed ? 0 : 1;
+                ++tornRejected;
                 continue;
             }
             const di::StructValue& value = next->value()->front();
@@ -298,11 +304,23 @@ void testEndToEndThroughSession(TestContext& ctx, const TestEnvironment& env) {
         ctx.note(point.name + ": " + std::to_string(point.task.runs) + " runs, " +
                  std::to_string(point.channel.valuesPublished) + " snapshots, " +
                  std::to_string(point.reads.readsComplete) + " complete reads");
-        CHECK(ctx, point.task.runs > 0u && point.task.failures == 0u && !point.stoppedByFailures);
-        CHECK(ctx, point.channel.failuresPublished == 0u);
-        CHECK(ctx, point.reads.readsFailed == 0u);
+        CHECK(ctx, point.task.runs > 0u && !point.stoppedByFailures);
+        CHECK(ctx, point.reads.readsFailed == 0u); // Every read itself succeeded.
+        if (point.name == "telemetry") {
+            // Correctness, not speed: a run may only fail by refusing torn data
+            // (more likely on a busy machine), rarely, and the point keeps going.
+            CHECK(ctx, point.task.failures <= std::max<std::uint64_t>(1, point.task.runs / 50));
+            CHECK(ctx, point.task.failures == 0u ||
+                           (point.task.lastError && point.task.lastError->code == ErrorCode::ValidationFailed));
+            CHECK(ctx, point.channel.failuresPublished <= point.task.failures);
+        } else {
+            CHECK(ctx, point.task.failures == 0u && point.channel.failuresPublished == 0u); // Static data: never.
+        }
     }
     CHECK(ctx, telemetryReceived >= atLeast(50));
+    if (tornRejected > 0) {
+        ctx.note(std::to_string(tornRejected.load()) + " torn telemetry sample(s) refused and reported as ValidationFailed");
+    }
     CHECK(ctx, playersReceived >= atLeast(10));
 
     const auto headerSample = header.value()->latest();

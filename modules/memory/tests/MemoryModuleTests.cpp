@@ -543,6 +543,14 @@ void testReleaseBecomesFree(TestContext& ctx, const TestEnvironment& env) {
     TARGET_COMMAND(ctx, session, "release ro", released);
     auto region = queryRegion(handle.get(), base);
     REQUIRE_OK(ctx, region);
+    if (region->state != RegionState::Free) {
+        // The target may reuse a released range at once (its own heap, for
+        // example). That is legitimate, but it must not still be our block.
+        ctx.note("released range reused by the target: " + describe(region.value()));
+        CHECK(ctx, !(region->allocationProtection == static_cast<std::uint32_t>(PAGE_READONLY) &&
+                     region->allocationBase == base && region->size == session->pages(4)));
+        return;
+    }
     CHECK(ctx, region->state == RegionState::Free);
     CHECK(ctx, region->type == RegionType::None);
     CHECK(ctx, region->protection == 0u);

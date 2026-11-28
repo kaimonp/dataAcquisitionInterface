@@ -47,7 +47,8 @@ bool isFinished(TaskState state) noexcept {
 
 } // namespace
 
-PeriodicTask::PeriodicTask(TaskFunction function) : function_(std::move(function)) {}
+PeriodicTask::PeriodicTask(TaskFunction function)
+    : function_(std::move(function)), publishedStatus_(std::make_shared<const TaskStatus>()) {}
 
 PeriodicTask::~PeriodicTask() {
     requestStop();
@@ -64,7 +65,20 @@ bool PeriodicTask::calledFromWorker() const {
 
 Error PeriodicTask::recordError(Error error) {
     statistics_.lastError = error;
+    publishStatus();
     return error;
+}
+
+void PeriodicTask::publishStatus() {
+    auto snapshot = std::make_shared<TaskStatus>(statistics_);
+    snapshot->state = state_;
+    snapshot->interval = interval_;
+    if (state_ == TaskState::Running) {
+        snapshot->nextDue = nextDue_;
+    }
+    std::shared_ptr<const TaskStatus> published = std::move(snapshot);
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    publishedStatus_.swap(published); // The previous snapshot is released outside the lock.
 }
 
 Result<void> PeriodicTask::configure(const TaskConfig& config) {
@@ -101,6 +115,7 @@ Result<void> PeriodicTask::configure(const TaskConfig& config) {
     statistics_.name = config.name;
     statistics_.policy = config.policy;
     statistics_.interval = config.interval;
+    publishStatus();
     return {};
 }
 
@@ -131,6 +146,7 @@ Result<void> PeriodicTask::setInterval(std::chrono::nanoseconds interval) {
         }
         wakeup_.notify_all();
     }
+    publishStatus();
     return {};
 }
 
@@ -163,6 +179,7 @@ Result<void> PeriodicTask::start() {
     slot_ = 0;
     nextDue_ = anchor_;
     state_ = TaskState::Running;
+    publishStatus();
     worker_ = std::thread([this] { workerLoop(); });
     workerId_ = worker_.get_id();
     return {};
@@ -184,6 +201,7 @@ void PeriodicTask::requestStop() noexcept {
         stopRequested_ = true;
         if (state_ == TaskState::Running) {
             state_ = TaskState::Stopping;
+            publishStatus();
         }
         cancellation_.requestCancellation();
     } catch (...) {
@@ -241,14 +259,12 @@ Result<void> PeriodicTask::waitForRuns(std::uint64_t count, std::chrono::millise
 }
 
 TaskStatus PeriodicTask::status() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    TaskStatus snapshot = statistics_;
-    snapshot.state = state_;
-    snapshot.interval = interval_;
-    if (state_ == TaskState::Running) {
-        snapshot.nextDue = nextDue_;
+    std::shared_ptr<const TaskStatus> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        snapshot = publishedStatus_;
     }
-    return snapshot;
+    return *snapshot; // Copied outside every lock.
 }
 
 void PeriodicTask::recordRun(RunRecord record) {
@@ -364,8 +380,10 @@ void PeriodicTask::workerLoop() {
             nextDue_ = finished + interval_;
         }
         // Manual FixedRate runs leave the grid untouched.
+        publishStatus();
     }
     state_ = completed && !stopRequested_ ? TaskState::Completed : TaskState::Stopped;
+    publishStatus();
     progress_.notify_all();
 }
 

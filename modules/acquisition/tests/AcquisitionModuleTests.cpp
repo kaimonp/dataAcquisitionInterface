@@ -428,9 +428,28 @@ void testFreeAndReleasedMemory(TestContext& ctx, const TestEnvironment& env) {
     REQUIRE_OK(ctx, before);
     CHECK(ctx, allZero(before->data(), before->size()));
 
+    // Decommitted: the address stays reserved (nothing else can be placed
+    // there), so the read must fail - deterministic.
+    TARGET_COMMAND(ctx, session, "decommit ro 0 4", decommitted);
+    auto afterDecommit = reader.readBytes(ro, 16);
+    REQUIRE_ERROR(ctx, afterDecommit, ErrorCode::MemoryInaccessible);
+
+    // Released: the address range is free, and the target itself may reuse
+    // it immediately for a new allocation (its heap, for example). Our block
+    // must be unreadable; something else being mapped there is legitimate.
     TARGET_COMMAND(ctx, session, "release ro", released);
     auto after = reader.readBytes(ro, 16);
-    REQUIRE_ERROR(ctx, after, ErrorCode::MemoryInaccessible);
+    if (after.hasValue()) {
+        MEMORY_BASIC_INFORMATION info{};
+        REQUIRE(ctx, ::VirtualQueryEx(handle.get(), reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(ro)), &info,
+                                      sizeof(info)) == sizeof(info));
+        const bool stillOurBlock = info.AllocationProtect == PAGE_READONLY && info.RegionSize == session->pages(4);
+        ctx.note("released address reused by the target: allocation protect " + hex(info.AllocationProtect) +
+                 ", region " + hex(info.RegionSize) + " bytes");
+        CHECK(ctx, !stillOurBlock);
+    } else {
+        CHECK(ctx, after.error().code == ErrorCode::MemoryInaccessible);
+    }
 }
 
 void testGuardPageIsNotTouched(TestContext& ctx, const TestEnvironment& env) {

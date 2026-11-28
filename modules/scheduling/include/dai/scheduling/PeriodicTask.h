@@ -18,7 +18,10 @@
 //
 // Thread safety: every public member may be called from any thread, except
 // that stop() and start() must not be called from inside the task function
-// (InvalidState; use requestStop() there).
+// (InvalidState; use requestStop() there). status() never competes with the
+// worker for its lock: the worker publishes an immutable status snapshot after
+// every change, and status() only copies a pointer to it, so callers polling
+// status() in a tight loop cannot starve the schedule.
 #pragma once
 
 #include "dai/common/Result.h"
@@ -29,6 +32,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -76,12 +80,15 @@ public:
     // Timeout on expiry; InvalidState if the worker ends first without reaching it.
     Result<void> waitForRuns(std::uint64_t count, std::chrono::milliseconds timeout) const;
 
+    // Consistent snapshot as of the most recent change. Cheap and wait-free
+    // with respect to the worker (see Thread safety above).
     TaskStatus status() const;
 
 private:
     void workerLoop();
     void recordRun(RunRecord record);
     Error recordError(Error error); // Caller holds mutex_.
+    void publishStatus();           // Caller holds mutex_: refreshes the snapshot returned by status().
 
     bool calledFromWorker() const; // Locks mutex_.
 
@@ -107,6 +114,11 @@ private:
     TaskStatus statistics_;
 
     CancellationSource cancellation_;
+
+    // Published status snapshot. Guarded by its own small mutex, held only to
+    // copy or replace the pointer, never together with long work.
+    mutable std::mutex statusMutex_;
+    std::shared_ptr<const TaskStatus> publishedStatus_;
 };
 
 } // namespace dai::scheduling

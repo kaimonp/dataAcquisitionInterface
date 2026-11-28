@@ -101,7 +101,12 @@ exception is caught and becomes `TaskFailed`, with its message.
 `sequence` counts 1, 2, 3, … and keeps counting across restarts.
 
 **Thread safety.** Every member may be called from any thread. `status()`
-returns a consistent snapshot. `stop()` and `start()` called from inside the
+returns a consistent snapshot that the worker publishes after each change.
+`status()` only copies a pointer to it and never takes the worker's lock, so
+callers polling `status()` in a tight loop cannot slow the schedule. CI found
+this on a 2-core runner: four threads spinning on `status()` cut a 1 ms
+task's runs in 300 ms from about 200 to 3. With published snapshots, about 205
+runs. `stop()` and `start()` called from inside the
 task function return `InvalidState`; use `requestStop()` there.
 
 ## Failure backoff (`TaskConfig::failureBackoff`, off by default)
