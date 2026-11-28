@@ -94,6 +94,19 @@ while (auto next = channel->waitForNewer(last, std::chrono::seconds(1))) {
 Each point owns its own `MemoryReader`, `PeriodicTask` and `SnapshotChannel`,
 so points share no mutable state.
 
+**Change-only publishing.** `AcquisitionPoint::publishOnlyChanges` (off by
+default) publishes a sample only when it differs from the latest one.
+- Unchanged samples are recorded as confirmations, so consumers aren't woken,
+  but `channel->freshness()` keeps reporting the data as `Fresh` while it
+  keeps being acquired.
+- Measured: 31 runs of static data gave 1 snapshot and 30 confirmations,
+  Fresh at 6× `staleAfter`. A one-byte change in the target published
+  snapshot 2. After stop, the data turned Stale.
+
+**Failure backoff.** `SessionConfig::failureBackoff` (off by default)
+lengthens a failing point's interval; see Module E. Measured: about 13
+attempts in 400 ms after the target died, instead of about 200.
+
 **Repeated failures.** This resolves the open item from Module E.
 - The channel coalesces identical consecutive failures, so consumers see
   one failure snapshot.
@@ -106,7 +119,7 @@ so points share no mutable state.
 
 ## Tests
 
-`build\vs2022-x64\bin\Debug\UnifiedLibraryTests.exe`: 8 tests, linking only
+`build\vs2022-x64\bin\Debug\UnifiedLibraryTests.exe`: 10 tests, linking only
 `dai.lib`.
 
 | Test | Verifies |
@@ -119,6 +132,8 @@ so points share no mutable state.
 | Session.TargetDeathStopsAllWork | Target killed: every point stops after exactly 5 failed runs, 1 failure snapshot + 4 suppressed, channels closed with ProcessTerminated, no further runs, last good data kept |
 | Session.ValidationRetriesWithinRun | A check that fails every other call: 2 attempts give 0 failures; 1 attempt gives alternating failures |
 | Session.StopAndDestructorCloseChannels | stop closes channels (Cancelled) and is idempotent; no restart; channels outlive the session; destroying a running session wakes consumers in < 1 s |
+| Session.FailureBackoff | Target killed with backoff and no auto-stop: attempts bounded (backoff at its 40 ms cap), still one failure snapshot |
+| Session.PublishOnlyChanges | Static data: 1 snapshot, all other runs confirmations, Fresh at 6x staleAfter; a target-side change publishes; Stale after stop |
 
 Additionally verified:
 - all 9 suites pass in Debug and Release (11 repeated runs, including `ctest -j 9`);

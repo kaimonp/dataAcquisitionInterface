@@ -493,7 +493,7 @@ void testScheduledTelemetryAcquisition(TestContext& ctx, const TestEnvironment& 
     CHECK(ctx, consistent >= 50);
     CHECK(ctx, regressions == 0);
     CHECK(ctx, lastTick > samples.front().tick); // The schedule observed the target advancing.
-    CHECK(ctx, period > 4.0 && period < 6.5);
+    CHECK(ctx, period > 5.0 - withinValue(1.0) && period < 5.0 + withinValue(1.5));
 }
 
 void testScheduledAcquisitionTargetExit(TestContext& ctx, const TestEnvironment& env) {

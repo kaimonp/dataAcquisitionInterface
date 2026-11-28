@@ -88,6 +88,31 @@ Snapshot<Reading> good = channel->latestValid();           // last successful va
    | Producer reports failures | A failed snapshot carrying the producer's error; `latestValid()` still returns the last good value with its own timestamp |
    | Producer closes | Waiters wake with `ChannelClosed` and the close reason. Any newer snapshot is delivered first; `latest()` stays readable; further publishing is refused |
 
+## Change-only publishing (`publishIfChanged`)
+
+`publishIfChanged(value[, acquisitionTime])` requires `T::operator==`.
+
+When the latest snapshot is valid and equal to `value`:
+- **No snapshot is created** and waiting consumers are not woken.
+- **A confirmation is recorded instead** (`ChannelStatus::confirmations`,
+  `lastConfirmedTime`), and the existing snapshot is returned.
+- **Unchanged data stays valid and fresh.** For the latest snapshot,
+  `dataAge()` and `freshness()` are measured from its most recent
+  confirmation, so data that keeps being re-acquired unchanged remains
+  `Fresh`, even though the snapshot itself (`Snapshot::age()`) is old. It
+  turns `Stale` only when acquisition stops. An older, superseded snapshot
+  keeps its own age.
+- **State changes are still published:** a different value, or the same
+  value after a failure (failed → valid).
+- **Ordering and closing apply to confirmations too:** old or future times
+  give InvalidArgument; after `close()`, ChannelClosed.
+- **Atomic with concurrent producers.** The comparison runs outside the
+  lock, but the decision is committed only if the snapshot it compared with
+  is still the latest; otherwise it compares again. Two consecutive
+  snapshots are never equal (tested with 4 producers × 1000 calls).
+
+`publish()` is unchanged and always creates a snapshot.
+
 ## Repeated failures (excess logging and work)
 
 When an acquisition keeps failing the same way, as after the target exits

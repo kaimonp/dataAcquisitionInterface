@@ -302,8 +302,8 @@ void testEndToEndThroughSession(TestContext& ctx, const TestEnvironment& env) {
         CHECK(ctx, point.channel.failuresPublished == 0u);
         CHECK(ctx, point.reads.readsFailed == 0u);
     }
-    CHECK(ctx, telemetryReceived >= 50u);
-    CHECK(ctx, playersReceived >= 10u);
+    CHECK(ctx, telemetryReceived >= atLeast(50));
+    CHECK(ctx, playersReceived >= atLeast(10));
 
     const auto headerSample = header.value()->latest();
     REQUIRE(ctx, headerSample.isValid());
@@ -408,11 +408,11 @@ void testValidationRetriesWithinRun(TestContext& ctx, const TestEnvironment& env
     std::uint64_t failures = 0, successes = 0;
     REQUIRE(ctx, run(2, failures, successes));
     ctx.note("attemptsPerRun 2: " + std::to_string(successes) + " ok, " + std::to_string(failures) + " failed");
-    CHECK(ctx, failures == 0u && successes > 10u); // Second attempt always succeeds.
+    CHECK(ctx, failures == 0u && successes > atLeast(10)); // Second attempt always succeeds.
 
     REQUIRE(ctx, run(1, failures, successes));
     ctx.note("attemptsPerRun 1: " + std::to_string(successes) + " ok, " + std::to_string(failures) + " failed");
-    CHECK(ctx, failures > 10u && successes > 10u); // Alternating: one run fails, the next succeeds.
+    CHECK(ctx, failures > atLeast(10) && successes > atLeast(10)); // Alternating: one run fails, the next succeeds.
 }
 
 void testStopAndDestructorCloseChannels(TestContext& ctx, const TestEnvironment& env) {
@@ -465,7 +465,76 @@ void testStopAndDestructorCloseChannels(TestContext& ctx, const TestEnvironment&
     consumer.join();
     const auto took = std::chrono::steady_clock::now() - destroyStarted;
     CHECK(ctx, sawClose.load());
-    CHECK(ctx, took < milliseconds(1000));
+    CHECK(ctx, took < within(milliseconds(1000)));
+}
+
+void testSessionFailureBackoff(TestContext& ctx, const TestEnvironment& env) {
+    LAUNCH(ctx, env, session);
+    dai::SessionConfig config;
+    config.maxConsecutiveFailures = 0; // Never stop: rely on backoff alone.
+    config.failureBackoff.enabled = true;
+    config.failureBackoff.multiplier = 2.0;
+    config.failureBackoff.maxDelay = milliseconds(40);
+    auto attached = dai::AcquisitionSession::attach(session->pid(), config);
+    REQUIRE_OK(ctx, attached);
+    dai::AcquisitionPoint point = telemetryPoint(*session); // 2 ms interval
+    auto channel = attached.value()->addPoint(point);
+    REQUIRE_OK(ctx, channel);
+    REQUIRE_OK(ctx, attached.value()->start());
+    REQUIRE_OK(ctx, channel.value()->waitForNewer(0, milliseconds(2000)));
+
+    TARGET_COMMAND(ctx, session, "kill 2", killed);
+    REQUIRE(ctx, session->waitForExit(5000));
+    std::this_thread::sleep_for(milliseconds(400));
+    const dai::PointStatus status = attached.value()->status().points.front();
+    REQUIRE_OK(ctx, attached.value()->stop());
+
+    ctx.note(std::to_string(status.task.failures) + " failed attempts in ~400 ms after the target died (" +
+             std::to_string(status.task.backoffDelays) + " backoff delays, now " +
+             std::to_string(std::chrono::duration_cast<milliseconds>(status.task.currentBackoff).count()) + " ms)");
+    CHECK(ctx, !status.stoppedByFailures);
+    CHECK(ctx, status.task.failures >= 3u && status.task.failures <= 20u); // ~200 without backoff.
+    CHECK(ctx, status.task.currentBackoff == milliseconds(40));
+    CHECK(ctx, status.channel.failuresPublished == 1u); // Still one failure snapshot for consumers.
+}
+
+void testSessionPublishOnlyChanges(TestContext& ctx, const TestEnvironment& env) {
+    LAUNCH(ctx, env, session);
+    auto attached = dai::AcquisitionSession::attach(session->pid());
+    REQUIRE_OK(ctx, attached);
+    dai::AcquisitionPoint point = playersPoint(*session); // Static data, read every 10 ms.
+    point.publishOnlyChanges = true;
+    point.staleAfter = milliseconds(50);
+    auto channel = attached.value()->addPoint(point);
+    REQUIRE_OK(ctx, channel);
+    REQUIRE_OK(ctx, attached.value()->start());
+    REQUIRE_OK(ctx, channel.value()->waitForNewer(0, milliseconds(2000)));
+
+    std::this_thread::sleep_for(milliseconds(300)); // 6x staleAfter of unchanged data.
+    const dai::PointStatus steady = attached.value()->status().points.front();
+    const auto latest = channel.value()->latest();
+    ctx.note(std::to_string(steady.task.runs) + " runs, " + std::to_string(steady.channel.valuesPublished) +
+             " snapshot(s), " + std::to_string(steady.channel.confirmations) + " confirmations");
+    CHECK(ctx, steady.task.runs >= atLeast(20));
+    CHECK(ctx, steady.channel.latestSequence == 1u);         // One snapshot for unchanged data.
+    CHECK(ctx, steady.channel.confirmations + 1 == steady.task.successes);
+    CHECK(ctx, latest.isValid() && matchesPlayer(latest.value()->at(7), 7)); // Valid...
+    CHECK(ctx, channel.value()->freshness(latest) == dai::transport::Freshness::Fresh); // ...and Fresh.
+    CHECK(ctx, latest.age() > milliseconds(250));
+
+    // The target changes one byte (player 2's flags): a new snapshot follows.
+    const std::uint64_t flagsOffset = 2 * sizeof(ts::PlayerRecord) + offsetof(ts::PlayerRecord, flags);
+    TARGET_COMMAND(ctx, session, "write structs " + std::to_string(flagsOffset) + " 7F", wrote);
+    auto next = channel.value()->waitForNewer(1, milliseconds(2000));
+    REQUIRE_OK(ctx, next);
+    CHECK(ctx, next->sequence() == 2u);
+    CHECK(ctx, next->value()->at(2).find("flags")->asUnsigned() == 0x7Fu);
+    CHECK(ctx, matchesPlayer(next->value()->at(3), 3)); // Everything else unchanged.
+
+    // Acquisition stops: the unchanged data becomes Stale.
+    REQUIRE_OK(ctx, attached.value()->stop());
+    std::this_thread::sleep_for(milliseconds(80));
+    CHECK(ctx, channel.value()->freshness(channel.value()->latest()) == dai::transport::Freshness::Stale);
 }
 
 const TestCase kTests[] = {
@@ -477,6 +546,8 @@ const TestCase kTests[] = {
     {"Session.TargetDeathStopsAllWork", testTargetDeathStopsAllWork},
     {"Session.ValidationRetriesWithinRun", testValidationRetriesWithinRun},
     {"Session.StopAndDestructorCloseChannels", testStopAndDestructorCloseChannels},
+    {"Session.FailureBackoff", testSessionFailureBackoff},
+    {"Session.PublishOnlyChanges", testSessionPublishOnlyChanges},
 };
 
 } // namespace

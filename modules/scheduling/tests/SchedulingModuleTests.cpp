@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -193,7 +194,7 @@ void testConfigurationAndStateErrors(TestContext& ctx, const TestEnvironment&) {
 
     const auto stopStarted = Clock::now();
     REQUIRE_OK(ctx, task.stop(1000ms));
-    CHECK(ctx, Clock::now() - stopStarted < 500ms); // A waiting worker wakes immediately.
+    CHECK(ctx, Clock::now() - stopStarted < within(500ms)); // A waiting worker wakes immediately.
     CHECK(ctx, task.status().state == TaskState::Stopped);
     CHECK(ctx, task.status().runs == 0u);
     REQUIRE_OK(ctx, task.stop()); // Idempotent.
@@ -229,8 +230,8 @@ void testFixedRateIntervalAccuracy(TestContext& ctx, const TestEnvironment&) {
     const double meanPeriod = toMs(span) / 14.0;
     ctx.note("mean period " + std::to_string(meanPeriod) + " ms, worst lateness " + ms(worstLateness) +
              ", max lateness reported " + ms(status.maxLateness));
-    CHECK(ctx, meanPeriod > 18.0 && meanPeriod < 22.0);
-    CHECK(ctx, worstLateness < 15ms);
+    CHECK(ctx, meanPeriod > 20.0 - withinValue(2.0) && meanPeriod < 20.0 + withinValue(2.0));
+    CHECK(ctx, worstLateness < within(15ms));
     CHECK(ctx, status.maxLateness >= worstLateness);
 }
 
@@ -305,7 +306,7 @@ void testSetIntervalWhileRunning(TestContext& ctx, const TestEnvironment&) {
 
     const std::vector<TaskContext> runs = recorder.contexts();
     ctx.note("10 runs at the new interval took " + ms(elapsed));
-    CHECK(ctx, elapsed < 90ms);
+    CHECK(ctx, elapsed < within(90ms));
     CHECK(ctx, task.status().interval == 5ms);
     for (std::size_t i = 2; i < 11; ++i) {
         CHECK(ctx, runs[i].scheduledTime - runs[i - 1].scheduledTime == 5ms); // New grid is exact.
@@ -413,7 +414,7 @@ void testCooperativeCancellation(TestContext& ctx, const TestEnvironment&) {
     const auto stopTook = Clock::now() - stopStarted;
     const TaskStatus status = task.status();
     ctx.note("stop during a run took " + ms(stopTook));
-    CHECK(ctx, stopTook < 200ms);
+    CHECK(ctx, stopTook < within(200ms));
     CHECK(ctx, status.state == TaskState::Stopped);
     CHECK(ctx, status.cancelled == 1u);
     CHECK(ctx, status.failures == 0u);
@@ -631,7 +632,7 @@ void testStatusSnapshotsUnderLoad(TestContext& ctx, const TestEnvironment&) {
     REQUIRE_OK(ctx, task.stop(1000ms));
     ctx.note(std::to_string(task.status().runs) + " runs observed by 4 concurrent readers");
     CHECK(ctx, inconsistencies == 0);
-    CHECK(ctx, task.status().runs >= 50u);
+    CHECK(ctx, task.status().runs >= atLeast(50));
 }
 
 void testDestructorStopsWorker(TestContext& ctx, const TestEnvironment&) {
@@ -650,6 +651,140 @@ void testDestructorStopsWorker(TestContext& ctx, const TestEnvironment&) {
     std::this_thread::sleep_for(30ms);
     CHECK(ctx, runs.load() == afterDestruction);
     CHECK(ctx, afterDestruction >= 1);
+}
+
+// ---------------------------------------------------------------- failure backoff
+
+FailureBackoff backoff(double multiplier, milliseconds maxDelay) {
+    FailureBackoff result;
+    result.enabled = true;
+    result.multiplier = multiplier;
+    result.maxDelay = maxDelay;
+    return result;
+}
+
+void testBackoffDelayArithmetic(TestContext& ctx, const TestEnvironment&) {
+    const FailureBackoff doubling = backoff(2.0, 50ms);
+    CHECK(ctx, backoffDelay(FailureBackoff{}, 10ms, 3) == 0ns);       // Disabled.
+    CHECK(ctx, backoffDelay(doubling, 10ms, 0) == 0ns);               // No failures.
+    CHECK(ctx, backoffDelay(doubling, 10ms, 1) == 20ms);
+    CHECK(ctx, backoffDelay(doubling, 10ms, 2) == 40ms);
+    CHECK(ctx, backoffDelay(doubling, 10ms, 3) == 50ms);              // Capped (80 ms > 50 ms).
+    CHECK(ctx, backoffDelay(doubling, 10ms, 1'000'000) == 50ms);      // No overflow, still the cap.
+    CHECK(ctx, backoffDelay(backoff(1.5, 1000ms), 10ms, 2) == 22'500us);
+    CHECK(ctx, backoffDelay(backoff(1.0, 1000ms), 10ms, 7) == 10ms);  // Multiplier 1: constant delay.
+    CHECK(ctx, backoffDelay(backoff(2.0, 1ms), 10ms, 4) == 10ms);     // Cap below the interval: the interval.
+}
+
+void testBackoffConfiguration(TestContext& ctx, const TestEnvironment&) {
+    Recorder recorder;
+    PeriodicTask task{recorder.function()};
+    TaskConfig settings = config("backoff", 10ms);
+    settings.failureBackoff = backoff(0.5, 100ms);
+    auto shrinking = task.configure(settings);
+    REQUIRE_ERROR(ctx, shrinking, ErrorCode::InvalidArgument);
+    settings.failureBackoff = backoff(std::numeric_limits<double>::quiet_NaN(), 100ms);
+    auto nan = task.configure(settings);
+    REQUIRE_ERROR(ctx, nan, ErrorCode::InvalidArgument);
+    settings.failureBackoff = backoff(2.0, 5ms);
+    auto smallCap = task.configure(settings);
+    REQUIRE_ERROR(ctx, smallCap, ErrorCode::InvalidArgument);
+    settings.failureBackoff = backoff(0.5, 1ms);
+    settings.failureBackoff.enabled = false; // Ignored while disabled.
+    REQUIRE_OK(ctx, task.configure(settings));
+}
+
+void testBackoffSlowsDownAndRecovers(TestContext& ctx, const TestEnvironment&) {
+    std::mutex mutex;
+    std::vector<Clock::time_point> starts;
+    std::vector<Clock::time_point> finishes;
+    PeriodicTask task{[&](const TaskContext& context) -> Result<void> {
+        const auto started = Clock::now();
+        Result<void> outcome = context.sequence <= 5 ? Result<void>{makeError(ErrorCode::ProcessTerminated, "down")}
+                                                     : Result<void>{};
+        std::lock_guard<std::mutex> lock(mutex);
+        starts.push_back(started);
+        finishes.push_back(Clock::now());
+        return outcome;
+    }};
+    TaskConfig settings = config("recovering", 5ms);
+    settings.failureBackoff = backoff(2.0, 40ms);
+    settings.maxRuns = 12;
+    REQUIRE_OK(ctx, task.configure(settings));
+    REQUIRE_OK(ctx, task.start());
+    REQUIRE_OK(ctx, task.waitForRuns(5, 5000ms));
+    const TaskStatus failing = task.status();
+    CHECK(ctx, failing.consecutiveFailures >= 5u);
+    CHECK(ctx, failing.currentBackoff == 40ms);
+    REQUIRE_OK(ctx, task.waitForRuns(12, 5000ms));
+
+    // Runs 1-5 fail: the waits after them are 10, 20, 40 (cap), 40, 40 ms.
+    const milliseconds expected[] = {10ms, 20ms, 40ms, 40ms, 40ms};
+    std::string gaps;
+    for (std::size_t i = 0; i < 5; ++i) {
+        const auto gap = starts[i + 1] - finishes[i];
+        gaps += ms(std::chrono::duration_cast<nanoseconds>(gap)) + " ";
+        CHECK(ctx, gap >= expected[i] - 1ms);
+        CHECK(ctx, gap <= expected[i] + within(15ms));
+    }
+    ctx.note("waits after failures: " + gaps);
+    // From run 6 on it succeeds: back to the 5 ms schedule.
+    for (std::size_t i = 6; i < 11; ++i) {
+        CHECK(ctx, starts[i + 1] - starts[i] < within(15ms));
+    }
+    const TaskStatus recovered = task.status();
+    CHECK(ctx, recovered.consecutiveFailures == 0u);
+    CHECK(ctx, recovered.currentBackoff == 0ns);
+    CHECK(ctx, recovered.backoffDelays == 5u);
+    CHECK(ctx, recovered.failures == 5u && recovered.successes == 7u);
+}
+
+void testBackoffBoundsWorkWhileFailing(TestContext& ctx, const TestEnvironment&) {
+    const auto failingRuns = [&](bool withBackoff) -> std::uint64_t {
+        PeriodicTask task{[](const TaskContext&) -> Result<void> {
+            return makeError(ErrorCode::ProcessTerminated, "target gone");
+        }};
+        TaskConfig settings = config("dead-target", 2ms);
+        if (withBackoff) {
+            settings.failureBackoff = backoff(2.0, 50ms);
+        }
+        if (!task.configure(settings) || !task.start()) {
+            return 0;
+        }
+        std::this_thread::sleep_for(500ms);
+        (void)task.stop(1000ms);
+        return task.status().runs;
+    };
+    const std::uint64_t without = failingRuns(false);
+    const std::uint64_t with = failingRuns(true);
+    // With backoff: waits of 4, 8, 16, 32, then 50 ms: about 13 attempts in 500 ms.
+    ctx.note("attempts in 500 ms against a dead target: " + std::to_string(without) + " without backoff, " +
+             std::to_string(with) + " with backoff");
+    CHECK(ctx, without >= atLeast(100));
+    CHECK(ctx, with >= 5u && with <= 20u);
+}
+
+void testCancelledRunsAreNotFailures(TestContext& ctx, const TestEnvironment&) {
+    std::atomic<bool> entered{false};
+    PeriodicTask task{[&](const TaskContext& context) -> Result<void> {
+        entered = true;
+        while (context.cancellation.sleepFor(2ms)) {
+        }
+        return context.cancellation.check();
+    }};
+    TaskConfig settings = config("cancel", 5ms);
+    settings.failureBackoff = backoff(2.0, 100ms);
+    REQUIRE_OK(ctx, task.configure(settings));
+    REQUIRE_OK(ctx, task.start());
+    const auto deadline = Clock::now() + 2s;
+    while (!entered && Clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE_OK(ctx, task.stop(1000ms));
+    const TaskStatus status = task.status();
+    CHECK(ctx, status.cancelled == 1u);
+    CHECK(ctx, status.consecutiveFailures == 0u);
+    CHECK(ctx, status.backoffDelays == 0u);
 }
 
 const TestCase kTests[] = {
@@ -671,6 +806,11 @@ const TestCase kTests[] = {
     {"Sync.RestartContinuesSequence", testRestartContinuesSequence},
     {"Sync.StatusSnapshotsUnderLoad", testStatusSnapshotsUnderLoad},
     {"Cleanup.DestructorStopsWorker", testDestructorStopsWorker},
+    {"Backoff.DelayArithmetic", testBackoffDelayArithmetic},
+    {"Backoff.Configuration", testBackoffConfiguration},
+    {"Backoff.SlowsDownAndRecovers", testBackoffSlowsDownAndRecovers},
+    {"Backoff.BoundsWorkWhileFailing", testBackoffBoundsWorkWhileFailing},
+    {"Backoff.CancelledRunsAreNotFailures", testCancelledRunsAreNotFailures},
 };
 
 } // namespace

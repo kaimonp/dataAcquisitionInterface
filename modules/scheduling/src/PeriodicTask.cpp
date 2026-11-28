@@ -4,6 +4,7 @@
 #include "dai/scheduling/SchedulePlanner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <string>
 
@@ -85,6 +86,15 @@ Result<void> PeriodicTask::configure(const TaskConfig& config) {
     }
     if (config.policy != SchedulePolicy::FixedRate && config.policy != SchedulePolicy::FixedDelay) {
         return recordError(makeError(ErrorCode::InvalidArgument, "configure: unknown schedule policy"));
+    }
+    if (config.failureBackoff.enabled) {
+        if (!(config.failureBackoff.multiplier >= 1.0) || !std::isfinite(config.failureBackoff.multiplier)) {
+            return recordError(makeError(ErrorCode::InvalidArgument, "configure: backoff multiplier must be >= 1"));
+        }
+        if (config.failureBackoff.maxDelay < config.interval) {
+            return recordError(makeError(ErrorCode::InvalidArgument,
+                                         "configure: backoff maxDelay is smaller than the interval"));
+        }
     }
     config_ = config;
     interval_ = config.interval;
@@ -320,16 +330,32 @@ void PeriodicTask::workerLoop() {
             groupLock.unlock();
         }
         const Clock::time_point finished = record.finishTime;
+        const bool cancelled = record.error && record.error->code == ErrorCode::Cancelled;
+        const bool failed = record.error && !cancelled;
 
         lock.lock();
         recordRun(std::move(record));
+        if (failed) {
+            ++statistics_.consecutiveFailures;
+        } else if (!cancelled) {
+            statistics_.consecutiveFailures = 0;
+        }
         progress_.notify_all();
 
         if (config.maxRuns != 0 && statistics_.runs >= config.maxRuns) {
             completed = true;
             break;
         }
-        if (!manual) {
+        const std::chrono::nanoseconds backoff =
+            backoffDelay(config.failureBackoff, interval_, statistics_.consecutiveFailures);
+        statistics_.currentBackoff = backoff;
+        if (backoff.count() > 0) {
+            // Backing off: the next run waits `backoff` after this one finished.
+            // The FixedRate grid is kept; on recovery the planner resumes it and
+            // counts the slots passed over as skipped.
+            nextDue_ = finished + std::chrono::duration_cast<Clock::duration>(backoff);
+            ++statistics_.backoffDelays;
+        } else if (!manual) {
             const ScheduleDecision decision = planNextRun(config.policy, interval_, anchor_, slot_, finished);
             nextDue_ = decision.nextDue;
             slot_ = decision.slot;

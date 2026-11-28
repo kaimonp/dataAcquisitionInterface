@@ -18,6 +18,12 @@
 //   - When updates stop, the last snapshot stays readable and unchanged;
 //     freshness() turns Stale after staleAfter; waitForNewer() times out.
 //     After close(), waiters wake at once with ChannelClosed.
+//   - Change-only publishing: publishIfChanged() does not create a snapshot
+//     when the value equals the latest one; it records a confirmation
+//     instead. dataAge()/freshness() of the latest snapshot are measured from
+//     its most recent confirmation, so unchanged data that is still being
+//     acquired remains valid and Fresh, and turns Stale only when acquisition
+//     stops.
 //
 // Thread safety: every member may be called concurrently from any number of
 // producer and consumer threads. A short mutex protects only the pointer swap,
@@ -80,6 +86,9 @@ struct ChannelStatus {
     std::uint64_t failuresSuppressed = 0;  // Coalesced repeats (counted, not published).
     std::uint64_t consecutiveFailures = 0; // Live count, including suppressed ones.
     std::uint64_t rejectedPublications = 0;
+    std::uint64_t confirmations = 0; // publishIfChanged() calls that found the value unchanged.
+    // Acquisition time of the newest data (latest publication or confirmation).
+    std::optional<Clock::time_point> lastConfirmedTime;
     std::optional<Clock::time_point> lastPublishTime;
     std::optional<Clock::time_point> lastAttemptTime; // Includes suppressed failures.
     bool closed = false;
@@ -135,6 +144,17 @@ public:
     }
     Result<Snapshot<T>> publishFailure(Error error, Clock::time_point acquisitionTime) {
         return publishRecord(std::nullopt, std::optional<Error>(std::move(error)), acquisitionTime);
+    }
+
+    // Change-only publishing. When the latest snapshot is valid and its value
+    // equals `value` (T::operator==), no snapshot is created: the call counts
+    // a confirmation, refreshes the latest snapshot's data age, and returns
+    // the existing snapshot (same sequence; consumers are not woken).
+    // Otherwise it behaves exactly like publish(). The comparison runs
+    // outside the channel lock. Errors as publish().
+    Result<Snapshot<T>> publishIfChanged(T value) { return publishChanged(std::move(value), std::nullopt); }
+    Result<Snapshot<T>> publishIfChanged(T value, Clock::time_point acquisitionTime) {
+        return publishChanged(std::move(value), acquisitionTime);
     }
 
     // No further publications; wakes every waiter. Idempotent (the first reason is kept).
@@ -207,14 +227,32 @@ public:
         return result;
     }
 
-    Freshness freshness(const Snapshot<T>& snapshot, Clock::time_point now = Clock::now()) const noexcept {
+    // How old the information in `snapshot` is: for the channel's latest
+    // snapshot, the time since it was last published or confirmed; for an
+    // older snapshot, its own age. Zero for an empty snapshot.
+    std::chrono::nanoseconds dataAge(const Snapshot<T>& snapshot, Clock::time_point now = Clock::now()) const {
+        if (snapshot.empty()) {
+            return std::chrono::nanoseconds{0};
+        }
+        Clock::time_point basis = snapshot.acquisitionTime();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (snapshot.record_ == latest_ && status_.lastConfirmedTime) {
+                basis = *status_.lastConfirmedTime;
+            }
+        }
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now - basis);
+    }
+
+    // NoData / Failed / Stale (dataAge > staleAfter) / Fresh.
+    Freshness freshness(const Snapshot<T>& snapshot, Clock::time_point now = Clock::now()) const {
         if (snapshot.empty()) {
             return Freshness::NoData;
         }
         if (!snapshot.isValid()) {
             return Freshness::Failed;
         }
-        if (config_.staleAfter.count() > 0 && snapshot.age(now) > config_.staleAfter) {
+        if (config_.staleAfter.count() > 0 && dataAge(snapshot, now) > config_.staleAfter) {
             return Freshness::Stale;
         }
         return Freshness::Fresh;
@@ -230,69 +268,133 @@ private:
 
     explicit SnapshotChannel(ChannelConfig config) : config_(std::move(config)) { status_.name = config_.name; }
 
-    Result<Snapshot<T>> publishRecord(std::optional<T> value, std::optional<Error> error,
-                                      std::optional<Clock::time_point> explicitAcquisitionTime) {
-        // Build the complete record outside the lock; nobody can see it until
-        // the single pointer assignment below.
+    // Builds a complete record outside the lock; nobody can see it until it
+    // is committed with a single pointer assignment.
+    static std::shared_ptr<Record> buildRecord(std::optional<T> value, std::optional<Error> error) {
         auto record = std::make_shared<Record>();
         record->wallTime = WallClock::now();
         record->value = std::move(value);
         record->error = std::move(error);
+        return record;
+    }
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            record->publishTime = Clock::now();
-            const Clock::time_point acquisitionTime = explicitAcquisitionTime.value_or(record->publishTime);
-            record->acquisitionTime = acquisitionTime;
-            status_.lastAttemptTime = record->publishTime;
-            if (status_.closed) {
-                ++status_.rejectedPublications;
-                return makeError(ErrorCode::ChannelClosed, "channel '" + config_.name + "' is closed");
-            }
-            if (acquisitionTime > record->publishTime) {
-                ++status_.rejectedPublications;
-                return makeError(ErrorCode::InvalidArgument,
-                                 "channel '" + config_.name + "': acquisition time is in the future");
-            }
-            if (latest_ && acquisitionTime < latest_->acquisitionTime) {
-                ++status_.rejectedPublications;
-                return makeError(ErrorCode::InvalidArgument, "channel '" + config_.name +
-                                                                 "': acquisition time is older than snapshot " +
-                                                                 std::to_string(latest_->sequence));
-            }
+    // Validates and publishes `record` (or coalesces a repeated failure).
+    // Caller holds mutex_. `published` is set when waiters must be notified.
+    Result<Snapshot<T>> commitLocked(std::shared_ptr<Record>& record,
+                                     std::optional<Clock::time_point> explicitAcquisitionTime, bool& published) {
+        record->publishTime = Clock::now();
+        const Clock::time_point acquisitionTime = explicitAcquisitionTime.value_or(record->publishTime);
+        record->acquisitionTime = acquisitionTime;
+        status_.lastAttemptTime = record->publishTime;
+        if (status_.closed) {
+            ++status_.rejectedPublications;
+            return makeError(ErrorCode::ChannelClosed, "channel '" + config_.name + "' is closed");
+        }
+        if (acquisitionTime > record->publishTime) {
+            ++status_.rejectedPublications;
+            return makeError(ErrorCode::InvalidArgument,
+                             "channel '" + config_.name + "': acquisition time is in the future");
+        }
+        if (status_.lastConfirmedTime && acquisitionTime < *status_.lastConfirmedTime) {
+            ++status_.rejectedPublications;
+            return makeError(ErrorCode::InvalidArgument, "channel '" + config_.name +
+                                                             "': acquisition time is older than snapshot " +
+                                                             std::to_string(status_.latestSequence) +
+                                                             " or its latest confirmation");
+        }
 
-            if (record->error) {
-                ++status_.consecutiveFailures;
-                const bool repeat = config_.coalesceRepeatedFailures && latest_ && latest_->error &&
-                                    latest_->error->code == record->error->code;
-                if (repeat) {
-                    ++status_.failuresSuppressed;
-                    return Snapshot<T>{latest_};
-                }
-            } else {
-                status_.consecutiveFailures = 0;
+        if (record->error) {
+            ++status_.consecutiveFailures;
+            const bool repeat = config_.coalesceRepeatedFailures && latest_ && latest_->error &&
+                                latest_->error->code == record->error->code;
+            if (repeat) {
+                ++status_.failuresSuppressed;
+                return Snapshot<T>{latest_};
             }
+        } else {
+            status_.consecutiveFailures = 0;
+        }
 
-            record->sequence = status_.latestSequence + 1;
-            record->consecutiveFailures = record->error ? status_.consecutiveFailures : 0;
-            latest_ = record; // Publication: one pointer assignment.
-            if (record->value) {
-                latestValid_ = record;
-                ++status_.valuesPublished;
-            } else {
-                ++status_.failuresPublished;
-            }
-            status_.latestSequence = record->sequence;
-            status_.lastPublishTime = record->publishTime;
-            if (config_.historyCapacity > 0) {
-                history_.push_back(record);
-                while (history_.size() > config_.historyCapacity) {
-                    history_.pop_front();
-                }
+        record->sequence = status_.latestSequence + 1;
+        record->consecutiveFailures = record->error ? status_.consecutiveFailures : 0;
+        latest_ = record; // Publication: one pointer assignment.
+        if (record->value) {
+            latestValid_ = record;
+            ++status_.valuesPublished;
+        } else {
+            ++status_.failuresPublished;
+        }
+        status_.latestSequence = record->sequence;
+        status_.lastPublishTime = record->publishTime;
+        status_.lastConfirmedTime = acquisitionTime;
+        if (config_.historyCapacity > 0) {
+            history_.push_back(record);
+            while (history_.size() > config_.historyCapacity) {
+                history_.pop_front();
             }
         }
-        changed_.notify_all();
-        return Snapshot<T>{std::shared_ptr<const Record>(std::move(record))};
+        published = true;
+        return Snapshot<T>{std::shared_ptr<const Record>(record)};
+    }
+
+    Result<Snapshot<T>> publishRecord(std::optional<T> value, std::optional<Error> error,
+                                      std::optional<Clock::time_point> explicitAcquisitionTime) {
+        auto record = buildRecord(std::move(value), std::move(error));
+        bool published = false;
+        Result<Snapshot<T>> result = [&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return commitLocked(record, explicitAcquisitionTime, published);
+        }();
+        if (published) {
+            changed_.notify_all();
+        }
+        return result;
+    }
+
+    // Change-only publication. The value comparison runs outside the lock;
+    // the decision is committed only if the snapshot it was compared with is
+    // still the latest (otherwise it compares again), so concurrent producers
+    // can never publish two consecutive snapshots with equal values.
+    Result<Snapshot<T>> publishChanged(T value, std::optional<Clock::time_point> explicitAcquisitionTime) {
+        auto record = buildRecord(std::optional<T>(std::move(value)), std::nullopt);
+        for (;;) {
+            std::shared_ptr<const Record> current;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                current = latest_;
+            }
+            const bool unchanged = current && current->value && *current->value == *record->value;
+
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (latest_ != current) {
+                continue; // Something was published meanwhile: compare against it instead.
+            }
+            if (unchanged) {
+                const Clock::time_point now = Clock::now();
+                const Clock::time_point acquisitionTime = explicitAcquisitionTime.value_or(now);
+                status_.lastAttemptTime = now;
+                if (status_.closed) {
+                    ++status_.rejectedPublications;
+                    return makeError(ErrorCode::ChannelClosed, "channel '" + config_.name + "' is closed");
+                }
+                if (acquisitionTime > now ||
+                    (status_.lastConfirmedTime && acquisitionTime < *status_.lastConfirmedTime)) {
+                    ++status_.rejectedPublications;
+                    return makeError(ErrorCode::InvalidArgument, "channel '" + config_.name +
+                                                                     "': confirmation time out of order");
+                }
+                ++status_.confirmations;
+                status_.lastConfirmedTime = acquisitionTime;
+                return Snapshot<T>{current};
+            }
+            bool published = false;
+            Result<Snapshot<T>> result = commitLocked(record, explicitAcquisitionTime, published);
+            lock.unlock();
+            if (published) {
+                changed_.notify_all();
+            }
+            return result;
+        }
     }
 
     const ChannelConfig config_;

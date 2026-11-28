@@ -580,6 +580,42 @@ void testRepeatedInterpretationDeterministic(TestContext& ctx, const TestEnviron
     }
 }
 
+void testValueEquality(TestContext& ctx, const TestEnvironment&) {
+    auto layout = playerLayout();
+    REQUIRE_OK(ctx, layout);
+    auto first = interpretStruct(layout.value(), ts::playerBytes(ts::makePlayer(3)));
+    auto same = interpretStruct(layout.value(), ts::playerBytes(ts::makePlayer(3)));
+    auto other = interpretStruct(layout.value(), ts::playerBytes(ts::makePlayer(4)));
+    REQUIRE_OK(ctx, first);
+    REQUIRE_OK(ctx, same);
+    REQUIRE_OK(ctx, other);
+    CHECK(ctx, first.value() == same.value());  // Separate interpretations of equal bytes.
+    CHECK(ctx, first.value() != other.value());
+
+    // One nested float differs: not equal.
+    std::vector<std::uint8_t> nested = ts::playerBytes(ts::makePlayer(3));
+    const float moved = 99.0f;
+    std::memcpy(nested.data() + offsetof(ts::PlayerRecord, position) + 8, &moved, sizeof(moved));
+    auto changed = interpretStruct(layout.value(), nested);
+    REQUIRE_OK(ctx, changed);
+    CHECK(ctx, first.value() != changed.value());
+    // Padding is not part of the value: different padding, equal values.
+    auto padded = interpretStruct(layout.value(), ts::playerBytes(ts::makePlayer(3), 0xCC));
+    REQUIRE_OK(ctx, padded);
+    CHECK(ctx, first.value() == padded.value());
+
+    CHECK(ctx, Value::fromSigned(1) != Value::fromUnsigned(1)); // Kinds differ: no conversions.
+    CHECK(ctx, Value::fromFloat(0.0) == Value::fromFloat(-0.0));
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(ctx, Value::fromFloat(nan) != Value::fromFloat(nan)); // NaN always counts as changed.
+    CHECK(ctx, Value::fromArray({Value::fromSigned(1)}) != Value::fromArray({Value::fromSigned(1), Value::fromSigned(2)}));
+    CHECK(ctx, Value::fromBytes({1, 2}) == Value::fromBytes({1, 2}));
+    CHECK(ctx, Value::fromString("a") != Value::fromString("b"));
+    StructValue renamed = first.value();
+    renamed.layoutName = "Other";
+    CHECK(ctx, renamed != first.value());
+}
+
 const TestCase kTests[] = {
     {"Primitive.LittleEndian", testPrimitiveLittleEndian},
     {"Primitive.BigEndian", testPrimitiveBigEndian},
@@ -597,6 +633,7 @@ const TestCase kTests[] = {
     {"Value.Accessors", testValueAccessors},
     {"Separation.RawAndInterpreted", testRawAndInterpretedStaySeparate},
     {"Reliability.RepeatedInterpretation", testRepeatedInterpretationDeterministic},
+    {"Value.Equality", testValueEquality},
 };
 
 } // namespace

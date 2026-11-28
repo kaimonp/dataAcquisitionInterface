@@ -129,6 +129,11 @@ padding.
   `OutOfBounds`.
 - **No implicit conversions:** `Value` accessors return nothing on a kind
   mismatch. For example, `asSigned()` on an unsigned value returns nothing.
+- **Deep equality.** `Value`, `NamedValue` and `StructValue` support `==`
+  and `!=`, compared kind by kind and element by element. Signed 1 is not
+  equal to Unsigned 1. Padding bytes are not part of a value. NaN never
+  equals itself, so a NaN value always counts as changed. Module F's
+  change-only publishing relies on this.
 
 ## Integration instructions
 

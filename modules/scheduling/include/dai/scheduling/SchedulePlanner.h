@@ -25,4 +25,10 @@ struct ScheduleDecision {
 ScheduleDecision planNextRun(SchedulePolicy policy, std::chrono::nanoseconds interval, Clock::time_point anchor,
                              std::uint64_t currentSlot, Clock::time_point finishedAt) noexcept;
 
+// Backoff delay after `consecutiveFailures` failed runs in a row:
+// min(interval * multiplier^k, max(maxDelay, interval)). Zero when backoff is
+// disabled or k is 0. `interval` must be positive.
+std::chrono::nanoseconds backoffDelay(const FailureBackoff& backoff, std::chrono::nanoseconds interval,
+                                      std::uint64_t consecutiveFailures) noexcept;
+
 } // namespace dai::scheduling

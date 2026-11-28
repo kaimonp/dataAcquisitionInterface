@@ -281,7 +281,7 @@ void testLiveRunningAdvancesConsistently(TestContext& ctx, const TestEnvironment
     CHECK(ctx, regressions == 0);
     // 1 ms interval with 1 ms timer resolution: ~300 updates in 300 ms. The
     // bound is loose so a loaded machine does not fail the test.
-    CHECK(ctx, finalTick >= 100u);
+    CHECK(ctx, finalTick >= atLeast(100));
     CHECK(ctx, lastTick <= finalTick);
 
     // Stopped means frozen.
@@ -345,7 +345,7 @@ void testLaunchFailure(TestContext& ctx, const TestEnvironment&) {
     const auto elapsed = std::chrono::steady_clock::now() - started;
     CHECK(ctx, session == nullptr);
     CHECK(ctx, error.find("CreateProcessW") != std::string::npos);
-    CHECK(ctx, elapsed < std::chrono::seconds(2)); // Fails fast; never waits for READY.
+    CHECK(ctx, elapsed < within(std::chrono::seconds(2))); // Fails fast; never waits for READY.
 }
 
 // ---------------------------------------------------------------- isolation and reliability
@@ -388,7 +388,7 @@ void testManyCommandsRoundTrip(TestContext& ctx, const TestEnvironment& env) {
     ctx.note(std::to_string(kCommands) + " commands in " + std::to_string(ms.count()) + " ms");
     CHECK(ctx, failures == 0);
     CHECK(ctx, session->transcript().size() == 2u * kCommands);
-    CHECK(ctx, ms.count() < 5000); // ~1 ms per round trip expected; polling used to cost ~16 ms.
+    CHECK(ctx, ms.count() < withinValue(5000)); // ~0.05 ms per round trip expected; polling used to cost ~16 ms.
 }
 
 void testRepeatedLaunchNoLeaks(TestContext& ctx, const TestEnvironment& env) {

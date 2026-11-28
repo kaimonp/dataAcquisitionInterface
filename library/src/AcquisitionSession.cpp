@@ -175,6 +175,7 @@ Result<std::shared_ptr<const SampleChannel>> AcquisitionSession::addPoint(Acquis
     taskConfig.interval = point->spec.interval;
     taskConfig.policy = point->spec.policy;
     taskConfig.highResolutionTimer = config_.highResolutionTimer;
+    taskConfig.failureBackoff = config_.failureBackoff;
     if (auto configured = point->task->configure(taskConfig); !configured) {
         return configured.error();
     }
@@ -207,7 +208,9 @@ Result<void> AcquisitionSession::runPoint(Point& point, const scheduling::TaskCo
                 continue;
             }
         }
-        auto publication = point.channel->publish(std::move(sample).value(), context.startTime); // F
+        auto publication = spec.publishOnlyChanges
+                               ? point.channel->publishIfChanged(std::move(sample).value(), context.startTime)
+                               : point.channel->publish(std::move(sample).value(), context.startTime); // F
         if (!publication) {
             failure = publication.error();
             break;

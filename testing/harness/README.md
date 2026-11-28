@@ -106,6 +106,14 @@ ScopedHandle handle = session->open(kInspectAccess);
 - **Cleanup.** The destructor closes stdin, waits up to 5 s, then terminates
   the target and joins the reader thread.
 
+## Timing tolerance (`DAI_TEST_TIMING_SCALE`)
+
+Speed-dependent checks use `within(limit)` and `withinValue(limit)` for upper
+bounds and `atLeast(n)` for minimum progress. All three are scaled by the
+`DAI_TEST_TIMING_SCALE` environment variable (default 1, clamped to 1..20);
+CI uses 3, and the runner prints the active scale. Correctness checks never
+use these helpers.
+
 ## Running
 
 ```powershell

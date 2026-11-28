@@ -1,5 +1,7 @@
 # DataAcquisitionInterface
 
+[![CI](https://github.com/kaimonp/dataAcquisitionInterface/actions/workflows/ci.yml/badge.svg)](https://github.com/kaimonp/dataAcquisitionInterface/actions/workflows/ci.yml)
+
 A modular C++17 library for acquiring and inspecting data from authorized
 Windows x64 processes. Each module is developed and tested on its own; the
 unified library `dai.lib` (Module G) is assembled from the tested modules.
@@ -16,7 +18,7 @@ unified library `dai.lib` (Module G) is assembled from the tested modules.
 | K: Test Harness (`testing/harness`) | 11/11 self-tests + 14/14 pipeline tests pass |
 | E: Acquisition Scheduling (`modules/scheduling`) | 18/18 tests pass |
 | F: Data Transport (`modules/transport`) | 13/13 tests pass |
-| G: Unified library (`library`) | 8/8 tests pass; awaiting review |
+| G: Unified library (`library`) | 10/10 tests pass |
 
 ## Layout
 
@@ -367,3 +369,29 @@ Manual check with the example program:
    `process: Terminated (exit code 3)` and `stopped by failures=yes`.
 
 Details: `library/README.md`.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main`, on pull requests, and
+on demand (*Actions → CI → Run workflow*). It uses `windows-2022` (VS 2022),
+with one job each for Debug and Release:
+
+1. Configure with `-DDAI_WARNINGS_AS_ERRORS=ON` (MSVC `/WX`).
+2. Build everything: all modules, the unified library, the example and all
+   test suites.
+3. `ctest`: all 9 suites.
+4. `cmake --install`, then build and run `library/tests/consumer`, an
+   out-of-tree project that uses only the installed package.
+5. On failure, upload the CTest log as an artifact.
+
+**Timing tolerance.** Shared runners are slower than a workstation, so CI sets
+`DAI_TEST_TIMING_SCALE=3`. This widens only the 20 speed checks (such as
+"finished within X ms" or "made at least N runs"). Correctness checks are
+never relaxed: ordering, no overlap, exact grids, and nothing torn, lost or
+misattributed. Locally the scale defaults to 1. To reproduce CI:
+
+```powershell
+cmake -S . -B build\ci-local -G "Visual Studio 17 2022" -A x64 -DDAI_WARNINGS_AS_ERRORS=ON
+cmake --build build\ci-local --config Release --parallel
+$env:DAI_TEST_TIMING_SCALE = "3"; ctest --test-dir build\ci-local -C Release
+```

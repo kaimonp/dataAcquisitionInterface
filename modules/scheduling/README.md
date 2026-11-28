@@ -104,6 +104,34 @@ exception is caught and becomes `TaskFailed`, with its message.
 returns a consistent snapshot. `stop()` and `start()` called from inside the
 task function return `InvalidState`; use `requestStop()` there.
 
+## Failure backoff (`TaskConfig::failureBackoff`, off by default)
+
+While a task keeps failing (for example, its target exited), the backoff
+spaces the attempts out:
+- **Delay.** After k failed runs in a row, the next run waits
+  `min(interval × multiplier^k, max(maxDelay, interval))` from when the
+  failed run finished, whatever the `SchedulePolicy`.
+- **Recovery.** One successful run returns the task to its normal schedule.
+  `FixedRate` resumes its original grid, and the slots passed over are
+  counted in `skippedSlots`.
+- **What counts as a failure.** Cancelled runs neither count nor reset.
+  Manual `trigger()` runs still start at once.
+- **Configuration.** `multiplier` must be at least 1, and `maxDelay` at least
+  `interval` (otherwise InvalidArgument).
+- **Status.** `TaskStatus::consecutiveFailures`, `currentBackoff` and
+  `backoffDelays`.
+- **Pure function.** The delay arithmetic is `backoffDelay()` in
+  `SchedulePlanner.h`.
+
+Measured:
+- Waits after 5 failures (interval 5 ms, ×2, cap 40 ms): 10.9 / 20.0 / 41.0 /
+  41.0 / 40.3 ms, then back to 5 ms.
+- Against a dead target, attempts in 500 ms went from **250 without backoff
+  to 13 with it**.
+
+`AcquisitionSession` exposes the same option as `SessionConfig::failureBackoff`.
+It combines with `maxConsecutiveFailures`: slow down first, then stop.
+
 ## Windows-specific behavior
 
 - **Timer resolution.** The default Windows timer resolution is about
@@ -127,12 +155,11 @@ Today this is contained in two places:
 - The producer can stop on `ChannelStatus::consecutiveFailures`, as the
   pipeline test does after 10 failures.
 
-Since Module G this is handled for the full pipeline:
+`FailureBackoff` (above) slows a failing task down. In addition, since Module G, the full pipeline handles it:
 `AcquisitionSession` stops a point and closes its channel after
 `SessionConfig::maxConsecutiveFailures` failed runs in a row (default 10).
-`PeriodicTask` itself remains policy-free. A scheduler-level option, such as
-a failure backoff that lengthens intervals while failing, can be added if a
-non-session user needs it.
+`PeriodicTask` itself never stops on its own; standalone users combine
+`failureBackoff` with their own stop policy based on `consecutiveFailures`.
 
 ## Integration instructions
 

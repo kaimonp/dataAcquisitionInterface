@@ -39,6 +39,18 @@ enum class TaskState {
 
 class ExclusionGroup;
 
+// Slows a task down while it keeps failing (e.g. its target process exited).
+// After k failed runs in a row, the next scheduled run is due
+//   min(interval * multiplier^k, max(maxDelay, interval))
+// after the failed run finished, whatever the SchedulePolicy. One successful
+// run returns the task to its normal schedule. Cancelled runs are not
+// failures. Manual trigger() runs still start at once.
+struct FailureBackoff {
+    bool enabled = false;
+    double multiplier = 2.0;                                // >= 1.0
+    std::chrono::nanoseconds maxDelay{std::chrono::seconds(10)}; // >= interval
+};
+
 struct TaskConfig {
     std::string name;
     std::chrono::nanoseconds interval{std::chrono::milliseconds(100)};
@@ -54,6 +66,8 @@ struct TaskConfig {
     // below ~16 ms are otherwise rounded up. Costs some power; per-process on
     // Windows 11, system-wide on older Windows 10 builds.
     bool highResolutionTimer = false;
+    // Off by default; see FailureBackoff.
+    FailureBackoff failureBackoff;
 };
 
 // Passed to every run.
@@ -91,7 +105,10 @@ struct TaskStatus {
     std::uint64_t failures = 0;      // Returned an error other than Cancelled, or threw.
     std::uint64_t cancelled = 0;     // Returned Cancelled.
     std::uint64_t manualRuns = 0;
-    std::uint64_t skippedSlots = 0;  // FixedRate slots missed because a run overran.
+    std::uint64_t skippedSlots = 0;  // FixedRate slots missed because a run overran or the task was backing off.
+    std::uint64_t consecutiveFailures = 0;    // Failed runs in a row (cancelled runs neither count nor reset).
+    std::uint64_t backoffDelays = 0;          // Times a backoff delay replaced the normal schedule.
+    std::chrono::nanoseconds currentBackoff{0}; // Delay before the next run while backing off; 0 otherwise.
     std::chrono::nanoseconds totalDuration{0};
     std::chrono::nanoseconds maxDuration{0};
     std::chrono::nanoseconds maxLateness{0};

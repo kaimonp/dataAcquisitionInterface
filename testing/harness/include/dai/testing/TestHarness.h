@@ -19,6 +19,7 @@
 #include <deque>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -123,6 +124,44 @@ inline std::string hex(std::uint64_t value) {
     char text[2 + 16 + 1];
     std::snprintf(text, sizeof(text), "0x%llX", static_cast<unsigned long long>(value));
     return text;
+}
+
+// ------------------------------------------------------------------ timing tolerance
+//
+// Speed-dependent checks ("finished within X ms", "made at least N runs") are
+// scaled by DAI_TEST_TIMING_SCALE (default 1, clamped to 1..20) so slow shared
+// machines such as CI runners do not fail them for reasons unrelated to the
+// code. Correctness checks (ordering, no overlap, exact grids, nothing torn or
+// lost) are never scaled.
+
+inline double timingScale() {
+    static const double scale = [] {
+        char text[32] = {};
+        const DWORD length = ::GetEnvironmentVariableA("DAI_TEST_TIMING_SCALE", text, sizeof(text));
+        if (length == 0 || length >= sizeof(text)) {
+            return 1.0;
+        }
+        const double value = std::atof(text);
+        return value < 1.0 ? 1.0 : (value > 20.0 ? 20.0 : value);
+    }();
+    return scale;
+}
+
+// An upper time limit, widened by the timing scale.
+template <typename Rep, typename Period>
+std::chrono::duration<Rep, Period> within(std::chrono::duration<Rep, Period> limit) {
+    return std::chrono::duration<Rep, Period>(static_cast<Rep>(static_cast<double>(limit.count()) * timingScale()));
+}
+
+// A plain-number upper limit (milliseconds, ratios), widened by the timing scale.
+inline double withinValue(double limit) {
+    return limit * timingScale();
+}
+
+// A minimum amount of progress, lowered by the timing scale (never below 1).
+inline std::uint64_t atLeast(std::uint64_t minimum) {
+    const auto scaled = static_cast<std::uint64_t>(static_cast<double>(minimum) / timingScale());
+    return scaled < 1 ? 1 : scaled;
 }
 
 inline DWORD currentHandleCount() {
@@ -457,6 +496,9 @@ inline int runTests(const char* title, const TestCase* begin, const TestCase* en
 
     env.targetAvailable = ::GetFileAttributesW(env.targetPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::printf("%s\n", title);
+    if (timingScale() != 1.0) {
+        std::printf("Timing tolerance scale: %.1f (DAI_TEST_TIMING_SCALE)\n", timingScale());
+    }
     std::printf("TestTarget: %s%s\n\n", narrow(env.targetPath).c_str(),
                 env.targetAvailable ? "" : "  [NOT FOUND - target-based tests will fail]");
 

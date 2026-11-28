@@ -85,6 +85,17 @@ constexpr const char* toString(Value::Kind kind) noexcept {
     return "Unknown";
 }
 
+// Deep equality: same kind and same content (nested structures and arrays
+// compared element by element). No conversions: Signed 1 != Unsigned 1.
+// Floats compare with ==, so NaN never equals itself (a NaN value always
+// counts as changed) and -0.0 == +0.0.
+bool operator==(const Value& left, const Value& right);
+inline bool operator!=(const Value& left, const Value& right) { return !(left == right); }
+bool operator==(const NamedValue& left, const NamedValue& right);
+inline bool operator!=(const NamedValue& left, const NamedValue& right) { return !(left == right); }
+bool operator==(const StructValue& left, const StructValue& right);
+inline bool operator!=(const StructValue& left, const StructValue& right) { return !(left == right); }
+
 // Compact single-line text for logs and debugging, e.g.
 // "PlayerRecord{magic=1145130289, position=Vec3{x=1.5, ...}, name=\"alpha\"}".
 std::string toString(const Value& value);

@@ -1,0 +1,64 @@
+# Builds every module, the unified library and all test suites in Debug and
+# Release with warnings as errors, runs CTest, and checks that the installed
+# dai package works for an out-of-tree project.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.config }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - config: Debug
+            preset: debug
+          - config: Release
+            preset: release
+    env:
+      # Shared runners are slower than a workstation: widen only the speed
+      # checks (see TestHarness.h). Correctness checks are never relaxed.
+      DAI_TEST_TIMING_SCALE: "3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake --preset vs2022-x64 -DDAI_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+      - name: Install package
+        run: cmake --install build/vs2022-x64 --config ${{ matrix.config }} --prefix "${{ runner.temp }}/dai"
+
+      - name: Package smoke test (out-of-tree consumer)
+        run: |
+          cmake -S library/tests/consumer -B "${{ runner.temp }}/consumer" -G "Visual Studio 17 2022" -A x64 -DDAI_PREFIX="${{ runner.temp }}/dai"
+          cmake --build "${{ runner.temp }}/consumer" --config ${{ matrix.config }}
+          & "${{ runner.temp }}/consumer/${{ matrix.config }}/consumer.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.config }}
+          path: build/vs2022-x64/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore

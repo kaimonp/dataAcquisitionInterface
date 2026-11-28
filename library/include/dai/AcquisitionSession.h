@@ -67,6 +67,11 @@ struct AcquisitionPoint {
     // attemptsPerRun times; read errors are not retried.
     std::function<Result<void>(const Sample&)> validate;
     std::uint32_t attemptsPerRun = 1;
+    // Publish only when the sample differs from the latest one. Unchanged
+    // samples are recorded as confirmations: consumers are not woken, but
+    // SampleChannel::dataAge()/freshness() still report the data as Fresh as
+    // long as it keeps being acquired. Off by default.
+    bool publishOnlyChanges = false;
 };
 
 struct SessionConfig {
@@ -78,6 +83,9 @@ struct SessionConfig {
     std::uint32_t maxConsecutiveFailures = 10;
     // 1 ms timer resolution for the workers (see Module E).
     bool highResolutionTimer = true;
+    // Slow a failing point down before (or instead of) stopping it; see
+    // scheduling::FailureBackoff. Off by default.
+    scheduling::FailureBackoff failureBackoff;
     acquisition::ReaderConfig reader{};
 };
 

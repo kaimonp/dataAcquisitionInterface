@@ -119,6 +119,31 @@ const Value* StructValue::findPath(std::string_view path) const {
     return value;
 }
 
+bool operator==(const Value& left, const Value& right) {
+    if (left.kind() != right.kind()) {
+        return false;
+    }
+    switch (left.kind()) {
+    case Value::Kind::Signed: return *left.asSigned() == *right.asSigned();
+    case Value::Kind::Unsigned: return *left.asUnsigned() == *right.asUnsigned();
+    case Value::Kind::Float: return *left.asFloat() == *right.asFloat();
+    case Value::Kind::Boolean: return *left.asBool() == *right.asBool();
+    case Value::Kind::String: return *left.asString() == *right.asString();
+    case Value::Kind::Bytes: return *left.asBytes() == *right.asBytes();
+    case Value::Kind::Array: return *left.asArray() == *right.asArray();
+    case Value::Kind::Struct: return *left.asStruct() == *right.asStruct();
+    }
+    return false;
+}
+
+bool operator==(const NamedValue& left, const NamedValue& right) {
+    return left.name == right.name && left.value == right.value;
+}
+
+bool operator==(const StructValue& left, const StructValue& right) {
+    return left.layoutName == right.layoutName && left.fields == right.fields;
+}
+
 std::string toString(const StructValue& value) {
     std::string text = value.layoutName + "{";
     for (std::size_t i = 0; i < value.fields.size(); ++i) {

@@ -138,7 +138,7 @@ void testWaitForNewer(TestContext& ctx, const TestEnvironment&) {
     producer.join();
     REQUIRE_OK(ctx, received);
     CHECK(ctx, received->sequence() == 1u && *received->value() == 7);
-    CHECK(ctx, waited >= 25ms && waited < 1000ms);
+    CHECK(ctx, waited >= 25ms && waited < within(1000ms));
 
     // Already newer: returns immediately.
     auto immediate = channel->waitForNewer(0, 2000ms);
@@ -150,7 +150,7 @@ void testWaitForNewer(TestContext& ctx, const TestEnvironment&) {
     auto timeout = channel->waitForNewer(1, 50ms);
     const auto timeoutTook = Clock::now() - timeoutStart;
     REQUIRE_ERROR(ctx, timeout, ErrorCode::Timeout);
-    CHECK(ctx, timeoutTook >= 45ms && timeoutTook < 1000ms);
+    CHECK(ctx, timeoutTook >= 45ms && timeoutTook < within(1000ms));
 }
 
 void testOrderingRules(TestContext& ctx, const TestEnvironment&) {
@@ -420,7 +420,7 @@ void testNoPartialPublication(TestContext& ctx, const TestEnvironment&) {
     ctx.note(std::to_string(checked.load()) + " 8 KiB snapshots verified by 6 readers during 5000 publications");
     CHECK(ctx, torn == 0);
     CHECK(ctx, mismatched == 0); // Metadata (sequence) always belongs to the same publication as the payload.
-    CHECK(ctx, checked > 1000u);
+    CHECK(ctx, checked > atLeast(1000));
 }
 
 // ---------------------------------------------------------------- validity, failures, coalescing
@@ -565,7 +565,7 @@ void testCloseWakesConsumers(TestContext& ctx, const TestEnvironment&) {
     }
     ctx.note("slowest waiter woke " + std::to_string(slowestWakeMs.load()) + " ms after close");
     CHECK(ctx, closedResults == 4);
-    CHECK(ctx, slowestWakeMs < 500);
+    CHECK(ctx, slowestWakeMs < withinValue(500));
 
     // The last value stays readable; publishing is refused; close is idempotent.
     CHECK(ctx, channel->latest().sequence() == 1u && *channel->latest().value() == 1);
@@ -578,6 +578,148 @@ void testCloseWakesConsumers(TestContext& ctx, const TestEnvironment&) {
     auto pending = channel->waitForNewer(0, 10ms);
     REQUIRE_OK(ctx, pending);
     CHECK(ctx, pending->sequence() == 1u);
+}
+
+// ---------------------------------------------------------------- change-only publishing
+
+void testUnchangedValuesNotRepublished(TestContext& ctx, const TestEnvironment&) {
+    auto channel = makeChannel<std::vector<int>>(ctx, named("changes"));
+    REQUIRE(ctx, channel != nullptr);
+    auto first = channel->publishIfChanged({1, 2, 3});
+    REQUIRE_OK(ctx, first);
+    CHECK(ctx, first->sequence() == 1u); // Nothing to compare with: published.
+
+    std::atomic<int> wakeups{0};
+    std::atomic<bool> stop{false};
+    std::thread consumer([&] {
+        std::uint64_t last = 1;
+        while (!stop) {
+            if (auto next = channel->waitForNewer(last, 10ms)) {
+                ++wakeups;
+                last = next->sequence();
+            }
+        }
+    });
+    for (int i = 0; i < 50; ++i) {
+        auto repeat = channel->publishIfChanged({1, 2, 3});
+        REQUIRE_OK(ctx, repeat);
+        CHECK(ctx, repeat->sameAs(first.value())); // The existing snapshot, unchanged.
+    }
+    std::this_thread::sleep_for(30ms);
+    ChannelStatus status = channel->status();
+    CHECK(ctx, status.latestSequence == 1u && status.valuesPublished == 1u);
+    CHECK(ctx, status.confirmations == 50u);
+    CHECK(ctx, wakeups == 0); // Consumers are not woken for unchanged data.
+
+    auto different = channel->publishIfChanged({1, 2, 4});
+    REQUIRE_OK(ctx, different);
+    CHECK(ctx, different->sequence() == 2u);
+    std::this_thread::sleep_for(30ms);
+    CHECK(ctx, wakeups == 1);
+    stop = true;
+    consumer.join();
+
+    // publish() still always creates a snapshot, equal or not.
+    REQUIRE_OK(ctx, channel->publish({1, 2, 4}));
+    CHECK(ctx, channel->status().latestSequence == 3u);
+}
+
+void testUnchangedDataStaysValidAndFresh(TestContext& ctx, const TestEnvironment&) {
+    ChannelConfig config = named("fresh-unchanged");
+    config.staleAfter = 50ms;
+    auto channel = makeChannel<int>(ctx, config);
+    REQUIRE(ctx, channel != nullptr);
+    REQUIRE_OK(ctx, channel->publishIfChanged(7));
+    const Snapshot<int> snapshot = channel->latest();
+
+    // Keep acquiring the same value for 3x staleAfter.
+    const auto until = Clock::now() + 150ms;
+    while (Clock::now() < until) {
+        REQUIRE_OK(ctx, channel->publishIfChanged(7));
+        std::this_thread::sleep_for(5ms);
+    }
+    const Snapshot<int> latest = channel->latest();
+    CHECK(ctx, latest.sameAs(snapshot));               // Still the original snapshot...
+    CHECK(ctx, latest.isValid() && *latest.value() == 7); // ...still valid...
+    CHECK(ctx, latest.age() >= 150ms);                 // ...whose own age is large,
+    CHECK(ctx, channel->dataAge(latest) < 50ms);       // but the data was just confirmed,
+    CHECK(ctx, channel->freshness(latest) == Freshness::Fresh); // so it is Fresh.
+    ctx.note("snapshot age " + std::to_string(std::chrono::duration_cast<milliseconds>(latest.age()).count()) +
+             " ms, data age " + std::to_string(std::chrono::duration_cast<milliseconds>(channel->dataAge(latest)).count()) +
+             " ms, " + std::to_string(channel->status().confirmations) + " confirmations");
+
+    // Acquisition stops: the same data becomes Stale.
+    std::this_thread::sleep_for(80ms);
+    CHECK(ctx, channel->freshness(latest) == Freshness::Stale);
+    // Deterministic boundary, relative to the last confirmation.
+    const auto confirmed = *channel->status().lastConfirmedTime;
+    CHECK(ctx, channel->freshness(latest, confirmed + 50ms) == Freshness::Fresh);
+    CHECK(ctx, channel->freshness(latest, confirmed + 51ms) == Freshness::Stale);
+
+    // An older (superseded) snapshot keeps its own age.
+    REQUIRE_OK(ctx, channel->publishIfChanged(8));
+    CHECK(ctx, channel->dataAge(snapshot) >= 230ms);
+    CHECK(ctx, channel->freshness(snapshot) == Freshness::Stale);
+    CHECK(ctx, channel->freshness(channel->latest()) == Freshness::Fresh);
+}
+
+void testChangeOnlyStateTransitions(TestContext& ctx, const TestEnvironment&) {
+    auto channel = makeChannel<int>(ctx, named("transitions"));
+    REQUIRE(ctx, channel != nullptr);
+    REQUIRE_OK(ctx, channel->publishIfChanged(5));
+    REQUIRE_OK(ctx, channel->publishFailure(makeError(ErrorCode::MemoryInaccessible, "blip")));
+    // Same value as before the failure: the state changed (failed -> valid), so it is published.
+    auto recovered = channel->publishIfChanged(5);
+    REQUIRE_OK(ctx, recovered);
+    CHECK(ctx, recovered->sequence() == 3u && recovered->isValid());
+    CHECK(ctx, channel->status().consecutiveFailures == 0u);
+
+    // Ordering rules apply to confirmations too.
+    const auto now = Clock::now();
+    REQUIRE_OK(ctx, channel->publishIfChanged(5, now));
+    auto older = channel->publishIfChanged(5, now - 1ms);
+    REQUIRE_ERROR(ctx, older, ErrorCode::InvalidArgument);
+    auto future = channel->publishIfChanged(5, Clock::now() + 1s);
+    REQUIRE_ERROR(ctx, future, ErrorCode::InvalidArgument);
+
+    // Closed: confirmations are refused like publications.
+    channel->close();
+    auto closed = channel->publishIfChanged(5);
+    REQUIRE_ERROR(ctx, closed, ErrorCode::ChannelClosed);
+    CHECK(ctx, channel->status().confirmations == 1u);
+}
+
+void testChangeOnlyConcurrentProducers(TestContext& ctx, const TestEnvironment&) {
+    ChannelConfig config = named("change-producers");
+    config.historyCapacity = 100000;
+    auto channel = makeChannel<int>(ctx, config);
+    REQUIRE(ctx, channel != nullptr);
+    // 4 producers each publish values that change only every 10 calls.
+    std::vector<std::thread> producers;
+    std::atomic<int> errors{0};
+    for (int p = 0; p < 4; ++p) {
+        producers.emplace_back([&] {
+            for (int i = 0; i < 1000; ++i) {
+                errors += channel->publishIfChanged(i / 10) ? 0 : 1;
+            }
+        });
+    }
+    for (std::thread& producer : producers) {
+        producer.join();
+    }
+    auto history = channel->readSince(0);
+    REQUIRE_OK(ctx, history);
+    bool noAdjacentDuplicates = true;
+    for (std::size_t i = 1; i < history->snapshots.size(); ++i) {
+        noAdjacentDuplicates = noAdjacentDuplicates &&
+                               *history->snapshots[i].value() != *history->snapshots[i - 1].value();
+    }
+    const ChannelStatus status = channel->status();
+    ctx.note(std::to_string(status.valuesPublished) + " snapshots and " + std::to_string(status.confirmations) +
+             " confirmations from 4000 calls");
+    CHECK(ctx, errors == 0);
+    CHECK(ctx, noAdjacentDuplicates); // Never two consecutive snapshots with equal values.
+    CHECK(ctx, status.valuesPublished + status.confirmations == 4000u);
 }
 
 const TestCase kTests[] = {
@@ -594,6 +736,10 @@ const TestCase kTests[] = {
     {"Validity.RepeatedFailuresCoalesced", testRepeatedFailuresCoalesced},
     {"Stopped.StaleWhenUpdatesStop", testStaleWhenUpdatesStop},
     {"Stopped.CloseWakesConsumers", testCloseWakesConsumers},
+    {"Changes.UnchangedNotRepublished", testUnchangedValuesNotRepublished},
+    {"Changes.UnchangedDataStaysValidAndFresh", testUnchangedDataStaysValidAndFresh},
+    {"Changes.StateTransitions", testChangeOnlyStateTransitions},
+    {"Changes.ConcurrentProducers", testChangeOnlyConcurrentProducers},
 };
 
 } // namespace

@@ -18,8 +18,13 @@ target_compile_definitions(dai_common INTERFACE
     NTDDI_VERSION=0x0A000004   # Windows 10 1709 (needed for IsWow64Process2)
 )
 
+option(DAI_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (CI turns this on)" OFF)
+
 if(MSVC)
     target_compile_options(dai_common INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    if(DAI_WARNINGS_AS_ERRORS)
+        target_compile_options(dai_common INTERFACE /WX)
+    endif()
 endif()
 
 # dai_common_win32: Win32 error helpers shared privately by Modules A-C
