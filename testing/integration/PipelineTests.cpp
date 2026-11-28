@@ -1,4 +1,4 @@
-// PipelineTests.cpp - End-to-end tests: Modules A -> B -> C -> D (-> E) against a live TestTarget.
+// PipelineTests.cpp - End-to-end tests: Modules A -> B -> C -> D -> E -> F against a live TestTarget.
 //
 // The module tests validate each stage on its own; this suite validates the
 // complete acquisition-to-interpretation pipeline on a real process:
@@ -7,6 +7,7 @@
 //   C  read the raw bytes
 //   D  interpret them with the documented layouts
 //   E  run the acquisition on a schedule (worker threads, intervals, exclusion)
+//   F  publish immutable snapshots to concurrent consumers
 // Raw bytes are kept and checked separately from interpreted values, and every
 // failure is attributed to the stage that produced it.
 //
@@ -25,6 +26,7 @@
 #include "dai/testing/TestLayouts.h"
 #include "dai/testing/TestStructures.h"
 #include "dai/testing/TestTargetLayout.h"
+#include "dai/transport/SnapshotChannel.h"
 
 #include <windows.h>
 
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <atomic>
 #include <iterator>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,6 +49,7 @@ namespace dm = dai::memory;
 namespace da = dai::acquisition;
 namespace di = dai::interpretation;
 namespace de = dai::scheduling;
+namespace df = dai::transport;
 namespace ts = dai::testing::structures;
 
 namespace {
@@ -590,6 +594,193 @@ void testSharedReaderWithExclusion(TestContext& ctx, const TestEnvironment& env)
     ctx.note(std::to_string(p.runs) + " player and " + std::to_string(t.runs) + " telemetry acquisitions through one reader");
 }
 
+// ---------------------------------------------------------------- full pipeline (Module F)
+
+// Cross-field consistency of an interpreted Telemetry value (sequence lock + checksum).
+bool consistentTelemetry(const di::StructValue& value) {
+    const auto sequence = value.find("sequence")->asUnsigned();
+    const auto sequenceEnd = value.find("sequenceEnd")->asUnsigned();
+    const auto tick = value.find("tick")->asUnsigned();
+    const auto reading = value.find("value")->asFloat();
+    const auto checksum = value.find("checksum")->asUnsigned();
+    return *sequence % 2 == 0 && *sequence == *sequenceEnd && *reading == ts::telemetryValue(*tick) &&
+           *checksum == ts::telemetryChecksum(*tick, *reading);
+}
+
+using TelemetryChannel = df::SnapshotChannel<di::StructValue>;
+
+// Producer run: acquire (C), interpret (D), reject torn samples, publish (F).
+// Returns the run's outcome to the scheduler (E).
+Result<void> produceTelemetry(da::MemoryReader& reader, const di::StructLayout& layout, std::uint64_t address,
+                              TelemetryChannel& channel, const de::TaskContext& context, std::atomic<int>& tornRetries) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const PipelineResult result = acquire(reader, layout, address, 1, sizeof(ts::Telemetry));
+        if (!result.ok()) {
+            (void)channel.publishFailure(*result.error, context.startTime);
+            return *result.error;
+        }
+        if (consistentTelemetry(result.values.front())) {
+            auto published = channel.publish(result.values.front(), context.startTime);
+            return published ? Result<void>{} : Result<void>{published.error()};
+        }
+        ++tornRetries; // Caught a write in progress; read again.
+    }
+    const Error torn = makeError(ErrorCode::ValidationFailed, "telemetry torn on 3 consecutive reads");
+    (void)channel.publishFailure(torn, context.startTime);
+    return torn;
+}
+
+struct ConsumerReport {
+    std::uint64_t received = 0;
+    std::uint64_t lastSequence = 0;
+    int violations = 0;
+    bool sawClose = false;
+};
+
+// Consumer thread: waits for each newer snapshot and checks every guarantee.
+void consumeTelemetry(const TelemetryChannel& channel, ConsumerReport& report) {
+    std::uint64_t lastTick = 0;
+    df::Clock::time_point lastAcquired{};
+    for (;;) {
+        auto next = channel.waitForNewer(report.lastSequence, std::chrono::milliseconds(3000));
+        if (!next) {
+            report.sawClose = next.error().code == ErrorCode::ChannelClosed;
+            report.violations += report.sawClose ? 0 : 1;
+            return;
+        }
+        const df::Snapshot<di::StructValue>& snapshot = next.value();
+        bool ok = snapshot.sequence() > report.lastSequence && snapshot.acquisitionTime() >= lastAcquired &&
+                  snapshot.acquisitionTime() <= snapshot.publishTime();
+        if (snapshot.isValid()) {
+            const di::StructValue& value = *snapshot.value();
+            const std::uint64_t tick = *value.find("tick")->asUnsigned();
+            ok = ok && consistentTelemetry(value) && tick >= lastTick; // Never torn, never backwards.
+            lastTick = tick;
+        }
+        report.violations += ok ? 0 : 1;
+        report.lastSequence = snapshot.sequence();
+        lastAcquired = snapshot.acquisitionTime();
+        ++report.received;
+    }
+}
+
+void testFullPipelineToConsumers(TestContext& ctx, const TestEnvironment& env) {
+    START_PIPELINE(ctx, env, session, connection);
+    auto layout = layouts::telemetry();
+    REQUIRE_OK(ctx, layout);
+    const std::uint64_t address = session->structure("Telemetry").address;
+    df::ChannelConfig channelConfig;
+    channelConfig.name = "telemetry";
+    channelConfig.staleAfter = std::chrono::milliseconds(100);
+    auto created = TelemetryChannel::create(channelConfig);
+    REQUIRE_OK(ctx, created);
+    TelemetryChannel& channel = *created.value();
+    TARGET_COMMAND(ctx, session, "live start 1", started);
+
+    std::vector<ConsumerReport> reports(4);
+    std::vector<std::thread> consumers;
+    for (ConsumerReport& report : reports) {
+        consumers.emplace_back([&channel, &report] { consumeTelemetry(channel, report); });
+    }
+
+    da::MemoryReader reader{connection.nativeHandle()};
+    std::atomic<int> tornRetries{0};
+    de::PeriodicTask producer{[&](const de::TaskContext& context) {
+        return produceTelemetry(reader, layout.value(), address, channel, context, tornRetries);
+    }};
+    de::TaskConfig taskConfig = scheduled("producer", std::chrono::milliseconds(2));
+    taskConfig.maxRuns = 200;
+    REQUIRE_OK(ctx, producer.configure(taskConfig));
+    REQUIRE_OK(ctx, producer.start());
+    REQUIRE_OK(ctx, producer.waitForRuns(200, std::chrono::milliseconds(10000)));
+    channel.close();
+    for (std::thread& consumer : consumers) {
+        consumer.join();
+    }
+    TARGET_COMMAND(ctx, session, "live stop", stopped);
+
+    const de::TaskStatus task = producer.status();
+    const df::ChannelStatus published = channel.status();
+    ctx.note(std::to_string(published.valuesPublished) + " snapshots published, " +
+             std::to_string(tornRetries.load()) + " torn reads retried before publishing");
+    for (std::size_t i = 0; i < reports.size(); ++i) {
+        ctx.note("consumer " + std::to_string(i) + ": " + std::to_string(reports[i].received) + " snapshots, last " +
+                 std::to_string(reports[i].lastSequence));
+        CHECK(ctx, reports[i].violations == 0);
+        CHECK(ctx, reports[i].sawClose);
+        CHECK(ctx, reports[i].lastSequence == published.latestSequence); // Every consumer reaches the end.
+        CHECK(ctx, reports[i].received >= 10u);
+    }
+    CHECK(ctx, task.failures == 0u && task.successes == 200u);
+    CHECK(ctx, published.valuesPublished == 200u && published.failuresPublished == 0u);
+    const df::Snapshot<di::StructValue> last = channel.latest();
+    REQUIRE(ctx, last.isValid());
+    CHECK(ctx, consistentTelemetry(*last.value()));
+    CHECK(ctx, *last.value()->find("tick")->asUnsigned() > 0u);
+}
+
+void testConsumersWhenTargetStops(TestContext& ctx, const TestEnvironment& env) {
+    START_PIPELINE(ctx, env, session, connection);
+    auto layout = layouts::telemetry();
+    REQUIRE_OK(ctx, layout);
+    const std::uint64_t address = session->structure("Telemetry").address;
+    df::ChannelConfig channelConfig;
+    channelConfig.name = "telemetry";
+    channelConfig.staleAfter = std::chrono::milliseconds(50);
+    auto created = TelemetryChannel::create(channelConfig);
+    REQUIRE_OK(ctx, created);
+    TelemetryChannel& channel = *created.value();
+    TARGET_COMMAND(ctx, session, "live start 1", started);
+
+    ConsumerReport report;
+    std::thread consumer([&] { consumeTelemetry(channel, report); });
+
+    da::MemoryReader reader{connection.nativeHandle()};
+    std::atomic<int> tornRetries{0};
+    de::PeriodicTask* self = nullptr;
+    de::PeriodicTask producer{[&](const de::TaskContext& context) -> Result<void> {
+        Result<void> outcome = produceTelemetry(reader, layout.value(), address, channel, context, tornRetries);
+        // Producer policy: after 10 consecutive failures, close the channel and stop.
+        if (channel.status().consecutiveFailures >= 10) {
+            channel.close(*channel.latest().error());
+            self->requestStop();
+        }
+        return outcome;
+    }};
+    self = &producer;
+    REQUIRE_OK(ctx, producer.configure(scheduled("producer", std::chrono::milliseconds(2))));
+    REQUIRE_OK(ctx, producer.start());
+    REQUIRE_OK(ctx, producer.waitForRuns(30, std::chrono::milliseconds(5000)));
+
+    TARGET_COMMAND(ctx, session, "kill 6", killed);
+    REQUIRE(ctx, session->waitForExit(5000));
+    consumer.join(); // Returns once the producer closes the channel.
+    REQUIRE_OK(ctx, producer.stop(std::chrono::milliseconds(2000)));
+
+    const df::ChannelStatus status = channel.status();
+    ctx.note(std::to_string(status.valuesPublished) + " values, then " + std::to_string(status.failuresPublished) +
+             " failure snapshot(s) and " + std::to_string(status.failuresSuppressed) + " suppressed repeats");
+    // Consumers were told once, not once per failed run.
+    CHECK(ctx, status.failuresPublished == 1u);
+    CHECK(ctx, status.failuresSuppressed >= 9u);
+    CHECK(ctx, status.closed);
+    REQUIRE(ctx, status.closeReason.has_value());
+    CHECK(ctx, status.closeReason->code == ErrorCode::ProcessTerminated);
+
+    CHECK(ctx, report.violations == 0);
+    CHECK(ctx, report.sawClose);
+    CHECK(ctx, report.lastSequence == status.latestSequence); // It saw the failure snapshot before the close.
+
+    // The last good reading stays available and is reported as stale.
+    const df::Snapshot<di::StructValue> lastGood = channel.latestValid();
+    REQUIRE(ctx, lastGood.isValid());
+    CHECK(ctx, consistentTelemetry(*lastGood.value()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(ctx, channel.freshness(lastGood) == df::Freshness::Stale);
+    CHECK(ctx, channel.freshness(channel.latest()) == df::Freshness::Failed);
+    CHECK(ctx, channel.latest().error()->code == ErrorCode::ProcessTerminated);
+}
+
 const TestCase kTests[] = {
     {"Pipeline.DiscoverConnectInspect", testDiscoverConnectInspect},
     {"Pipeline.PlayersEndToEnd", testPlayersEndToEnd},
@@ -603,11 +794,13 @@ const TestCase kTests[] = {
     {"Scheduled.TelemetryAcquisition", testScheduledTelemetryAcquisition},
     {"Scheduled.TargetExitDuringSchedule", testScheduledAcquisitionTargetExit},
     {"Scheduled.SharedReaderWithExclusion", testSharedReaderWithExclusion},
+    {"Transport.FullPipelineToConsumers", testFullPipelineToConsumers},
+    {"Transport.ConsumersWhenTargetStops", testConsumersWhenTargetStops},
 };
 
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
-    return runTests("DAI pipeline integration tests (A -> B -> C -> D -> E)", std::begin(kTests), std::end(kTests), argc,
+    return runTests("DAI pipeline integration tests (A -> B -> C -> D -> E -> F)", std::begin(kTests), std::end(kTests), argc,
                     argv);
 }

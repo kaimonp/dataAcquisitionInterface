@@ -46,6 +46,8 @@ enum class ErrorCode : std::uint32_t {
     InvalidState,          // Operation not allowed in the object's current state.
     Cancelled,             // Work stopped because cancellation was requested.
     TaskFailed,            // A scheduled task threw an exception.
+    // Added for Module F (data transport).
+    ChannelClosed,         // The producer closed the channel; no further snapshots will arrive.
 };
 
 constexpr const char* toString(ErrorCode code) noexcept {
@@ -71,6 +73,7 @@ constexpr const char* toString(ErrorCode code) noexcept {
     case ErrorCode::InvalidState: return "InvalidState";
     case ErrorCode::Cancelled: return "Cancelled";
     case ErrorCode::TaskFailed: return "TaskFailed";
+    case ErrorCode::ChannelClosed: return "ChannelClosed";
     }
     return "Unknown";
 }

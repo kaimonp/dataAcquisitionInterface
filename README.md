@@ -10,9 +10,9 @@ library is assembled only after every module passes its tests.
 | B: Memory Region Inspection (`modules/memory`) | 18/18 tests pass |
 | C: Memory Acquisition (`modules/acquisition`) | 21/21 tests pass |
 | D: Data Interpretation (`modules/interpretation`) | 16/16 tests pass |
-| K: Test Harness (`testing/harness`) | 11/11 self-tests + 12/12 pipeline tests pass |
-| E: Acquisition Scheduling (`modules/scheduling`) | 18/18 tests pass; awaiting review |
-| F: Data Transport | Not started |
+| K: Test Harness (`testing/harness`) | 11/11 self-tests + 14/14 pipeline tests pass |
+| E: Acquisition Scheduling (`modules/scheduling`) | 18/18 tests pass |
+| F: Data Transport (`modules/transport`) | 13/13 tests pass; awaiting review |
 
 ## Layout
 
@@ -25,7 +25,7 @@ testing/harness/          Module K (see testing/harness/README.md)
   include/dai/testing/    TestTargetLayout.h, TestStructures.h, TestLayouts.h (expected results)
                           TestHarness.h: test framework + TargetSession (tests only)
   tests/                  HarnessSelfTests.exe
-testing/integration/      PipelineTests.exe: A -> B -> C -> D -> E on a live target
+testing/integration/      PipelineTests.exe: A -> B -> C -> D -> E -> F on a live target
 modules/process/          Module A (see modules/process/README.md)
   include/dai/process/    Public headers
   src/                    Implementation + private Win32 helpers
@@ -38,6 +38,8 @@ modules/interpretation/   Module D (see modules/interpretation/README.md)
   tests/                  InterpretationModuleTests.exe
 modules/scheduling/       Module E (see modules/scheduling/README.md)
   tests/                  SchedulingModuleTests.exe
+modules/transport/        Module F (see modules/transport/README.md), header-only
+  tests/                  TransportModuleTests.exe
 ```
 
 ## Visual Studio 2022 setup
@@ -258,8 +260,8 @@ contents are exact.
 
 ```powershell
 build\vs2022-x64\bin\Debug\HarnessSelfTests.exe   # 11 tests: the target and harness themselves
-build\vs2022-x64\bin\Debug\PipelineTests.exe      # 12 tests: A -> B -> C -> D -> E on a live target
-ctest --preset debug                                 # all 7 suites
+build\vs2022-x64\bin\Debug\PipelineTests.exe      # 14 tests: A -> B -> C -> D -> E -> F on a live target
+ctest --preset debug                                 # all 8 suites
 ```
 
 The self-tests check the target's layout, contents, protocol, error replies,
@@ -309,3 +311,33 @@ Scheduled pipeline tests (`PipelineTests.exe --filter Scheduled`):
 | Scheduled.TelemetryAcquisition | 60 runs of C+D at 5 ms while the target updates: no failures, no overlap, ticks never go backwards, mean period 4 to 6.5 ms |
 | Scheduled.TargetExitDuringSchedule | Target killed mid-schedule: runs keep going, fail with ProcessTerminated, and stop cleanly; A reports exit code 4 |
 | Scheduled.SharedReaderWithExclusion | Two tasks share one MemoryReader through an ExclusionGroup: no overlap, reader counters exact |
+
+## Module F test procedure
+
+Run `build\vs2022-x64\bin\Debug\TransportModuleTests.exe`. Expected:
+`13 tests run, 13 passed, 0 failed`. The full six-module pipeline is covered
+by `PipelineTests.exe --filter Transport`. Module F ran 35 times on its own
+and all 8 suites ran 11 times (including `ctest -j 8`) without a failure.
+
+| Priority | Test | Verifies |
+|---|---|---|
+| | Config.CreateAndEmpty | Invalid configs rejected; empty channel: sequence 0, NoData, no history |
+| 1. Immutable | Immutable.SnapshotsNeverChange | Const-only access (compile-time check); a held snapshot keeps its value and storage through 50 publications and outlives the channel |
+| 2. Sync | Sync.WaitForNewer | Blocks until published; returns at once if newer exists; Timeout after the requested time |
+| 2. Sync | Sync.OrderingRules | Older or future acquisition times rejected; equal times allowed |
+| 2. Sync | Sync.ConcurrentProducers | 4 producers × 500 publications: none rejected, contiguous sequences, every value once, times ordered |
+| 3. Readers | Readers.ManySimultaneousMonotonic | 8 readers (blocking and polling) during 3000 publications: strictly increasing sequences, values match, all reach the final snapshot |
+| 3. Readers | Readers.HistoryWithoutLoss | Ring of 5: exact retained range and `missed` count; a keeping-up reader sees all 500 exactly once |
+| 4. Metadata | Metadata.TimestampsAndSequences | Sequences 1..20 including failures; acquisition ≤ publish; wall clock in range; age; counters |
+| 5. Atomic | Atomic.NoPartialPublication | 8 KiB payloads, 6 readers, 5000 publications: no torn payload, metadata always matches its payload |
+| Validity | Validity.FailuresAndLatestValid | Failed snapshot keeps the producer's error; `latestValid` keeps the last value; freshness Failed |
+| Validity | Validity.RepeatedFailuresCoalesced | 100 identical failures: 1 snapshot, 99 suppressed, 1 consumer wake-up; new error and recovery published; can be turned off |
+| 6. Stopped | Stopped.StaleWhenUpdatesStop | Quiet producer: same snapshot, Stale after 50 ms (deterministic boundary), Timeout; Fresh again on resume |
+| 6. Stopped | Stopped.CloseWakesConsumers | 4 waiters woken in under 1 ms with the close reason; last value readable; publish refused; first reason kept |
+
+Full pipeline tests:
+
+| Test | Verifies |
+|---|---|
+| Transport.FullPipelineToConsumers | E schedules C+D every 2 ms; torn samples retried before publishing; 4 consumer threads each receive all 200 snapshots with no torn data, increasing sequences, ordered times and non-decreasing ticks |
+| Transport.ConsumersWhenTargetStops | Target killed: 10 failed runs give 1 failure snapshot + 9 suppressed; the producer closes the channel; the consumer sees the failure then ChannelClosed; the last good value stays available and becomes Stale |

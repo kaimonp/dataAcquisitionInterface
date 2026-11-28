@@ -116,6 +116,21 @@ task function return `InvalidState`; use `requestStop()` there.
 - **The destructor joins the worker.** Never destroy a `PeriodicTask` from
   inside its own task function.
 
+## Known follow-up: repeated failures
+
+A task keeps running after its target exits, so every run fails the same way.
+In the pipeline test that was 5 to 10 `ProcessTerminated` runs. That's
+correct, but each failed run still costs a read attempt and a status update.
+Today this is contained in two places:
+- Module F coalesces identical consecutive failures, so consumers see one
+  snapshot and aren't woken for repeats.
+- The producer can stop on `ChannelStatus::consecutiveFailures`, as the
+  pipeline test does after 10 failures.
+
+A scheduler-level policy is still open, for example
+`TaskConfig::maxConsecutiveFailures` (stop automatically) or a failure
+backoff (longer intervals while failing).
+
 ## Integration instructions
 
 1. CMake: `add_subdirectory(modules/scheduling)` and
