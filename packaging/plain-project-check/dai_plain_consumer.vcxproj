@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  dai plain-project consumer check: uses the dai package the way a plain
+  Visual Studio project (no CMake) would: manual include path,
+  daid.lib / dai.lib + winmm.lib, default /MDd / /MD runtime. See README.md.
+
+  Properties (override with /p:Name=Value):
+    DaiRoot     the extracted package (default: dist\dai-1.0.0-windows-x64)
+    DaiLibName  force a library, e.g. a mismatched one for the negative link test
+  Output goes to build\plain-project-check\ (ignored by git).
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{6E2B4C1A-3D5F-4A8B-9C7E-1F0A2B3C4D5E}</ProjectGuid>
+    <RootNamespace>dai_plain_consumer</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <DaiRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..'))</DaiRepoRoot>
+    <DaiRoot Condition="'$(DaiRoot)'==''">$(DaiRepoRoot)\dist\dai-1.0.0-windows-x64</DaiRoot>
+    <DaiHarnessInclude>$(DaiRepoRoot)\testing\harness\include</DaiHarnessInclude>
+    <DaiLibName Condition="'$(DaiLibName)'=='' And '$(Configuration)'=='Debug'">daid.lib</DaiLibName>
+    <DaiLibName Condition="'$(DaiLibName)'=='' And '$(Configuration)'=='Release'">dai.lib</DaiLibName>
+    <OutDir>$(DaiRepoRoot)\build\plain-project-check\$(Configuration)\</OutDir>
+    <IntDir>$(DaiRepoRoot)\build\plain-project-check\obj\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalIncludeDirectories>$(DaiRoot)\include;$(DaiHarnessInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Debug'">_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>$(DaiRoot)\lib\$(DaiLibName);winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="main.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

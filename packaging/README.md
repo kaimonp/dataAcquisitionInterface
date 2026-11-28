@@ -36,15 +36,36 @@ target_link_libraries(my_app PRIVATE dai::dai)
 ### Minimal program
 ```cpp
 #include "dai/dai.h"
+#include <cstdio>
 
-auto session = dai::AcquisitionSession::attach(pid).value();
+// Every call returns dai::Result<T>: check it before using the value.
+// value() on a failed result throws std::bad_variant_access.
+auto session = dai::AcquisitionSession::attach(pid);
+if (!session) {
+    std::printf("attach failed: %s\n", session.error().describe().c_str());
+    return 1;
+}
+
 dai::AcquisitionPoint point;              // name, address, layout, interval, ...
-auto channel = session->addPoint(point).value();
-session->start();
-auto snapshot = channel->waitForNewer(0, std::chrono::seconds(1));
+auto channel = session.value()->addPoint(point);
+if (!channel) { /* channel.error().describe() */ return 1; }
+
+if (auto started = session.value()->start(); !started) { /* started.error() */ return 1; }
+
+auto snapshot = channel.value()->waitForNewer(0, std::chrono::seconds(1));
+if (snapshot && snapshot.value().isValid()) {
+    const dai::Sample& sample = *snapshot.value().value();
+    // ...
+}
 ```
-The full documentation is in the repository's `library/README.md` and the
-module READMEs.
+`Result` is `[[nodiscard]]`, so ignoring one (for example the result of
+`start()`) gives a compiler warning.
+
+The full documentation is not part of this package. It is in the dai source
+repository: `library/README.md` (the unified library and
+`AcquisitionSession`) and `modules/<name>/README.md` for each module
+(`process`, `memory`, `acquisition`, `interpretation`, `scheduling`,
+`transport`).
 
 ## Requirements and compatibility
 
