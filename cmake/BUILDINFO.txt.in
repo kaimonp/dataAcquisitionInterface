@@ -1,0 +1,17 @@
+dai @DAI_VERSION@ - build information
+
+Platform      Windows x64
+Compiler      @CMAKE_CXX_COMPILER_ID@ @CMAKE_CXX_COMPILER_VERSION@ (@CMAKE_GENERATOR@, toolset @CMAKE_VS_PLATFORM_TOOLSET@)
+C++ standard  C++17
+Libraries     lib/dai.lib   Release, /MD  (dynamic CRT, _ITERATOR_DEBUG_LEVEL=0)
+              lib/daid.lib  Debug,   /MDd (dynamic debug CRT, _ITERATOR_DEBUG_LEVEL=2)
+System libs   kernel32.lib (default), winmm.lib
+
+Compatibility
+  - Link with the MSVC toolset above or newer (Visual Studio 2022). A static
+    library cannot be linked by an older toolset than the one that built it.
+  - Use dai.lib for Release (/MD) and daid.lib for Debug (/MDd) builds; the
+    CRT and iterator-debug settings must match. find_package(dai) selects the
+    right one automatically.
+  - Public headers do not require <windows.h> or any preprocessor definitions,
+    and work after <windows.h> with or without NOMINMAX / UNICODE.

@@ -190,7 +190,7 @@ public:
     Result<Snapshot<T>> waitForNewer(std::uint64_t afterSequence, std::chrono::milliseconds timeout) const {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto ready = [&] { return status_.latestSequence > afterSequence || status_.closed; };
-        if (timeout == std::chrono::milliseconds::max()) {
+        if (timeout == (std::chrono::milliseconds::max)()) {
             changed_.wait(lock, ready);
         } else {
             changed_.wait_for(lock, timeout, ready);

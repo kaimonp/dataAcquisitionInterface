@@ -61,7 +61,7 @@ Result<std::vector<T>> decodeArray(ByteView data, std::size_t offset, std::size_
     if (count == 0) {
         return makeError(ErrorCode::InvalidArgument, "decodeArray: count is 0");
     }
-    if (count > (std::numeric_limits<std::size_t>::max() - offset) / sizeof(T) ||
+    if (count > ((std::numeric_limits<std::size_t>::max)() - offset) / sizeof(T) ||
         offset + count * sizeof(T) > data.size) {
         return makeError(ErrorCode::OutOfBounds, "decodeArray: " + std::to_string(count) + " x " +
                                                      std::to_string(sizeof(T)) + " bytes at offset " +

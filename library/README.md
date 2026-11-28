@@ -36,16 +36,17 @@ add_subdirectory(path/to/DataAcquisitionInterface)
 target_link_libraries(my_app PRIVATE dai::dai)
 ```
 
-### From an installed package
-```powershell
-cmake --install build\vs2022-x64 --prefix C:\libs\dai --config Release
+### From a release package (or a local install)
+Download `dai-<version>-windows-x64.zip` from the GitHub release, or build one
+with `packaging/package.ps1`; see `packaging/README.md`. Then:
+```cmake
+find_package(dai 1.0 CONFIG REQUIRED)   # CMAKE_PREFIX_PATH = the extracted folder
+target_link_libraries(my_app PRIVATE dai::dai)
 ```
-This produces `C:\libs\dai\lib\dai.lib`, plus `C:\libs\dai\include\dai\...`
-(26 public headers). In Visual Studio:
-1. *C/C++ → Additional Include Directories* = `C:\libs\dai\include`
-2. *Linker → Additional Dependencies* = `C:\libs\dai\lib\dai.lib;winmm.lib`
-3. C++17 or newer, x64. Install Debug and Release builds to separate
-   prefixes; the runtime library must match.
+The package holds `lib/dai.lib` (Release, `/MD`) and `lib/daid.lib` (Debug,
+`/MDd`); `find_package` picks the right one. A plain Visual Studio project
+adds `<package>\include` to its include path and links `dai.lib` or
+`daid.lib`, plus `winmm.lib`.
 
 ### Example
 ```cpp

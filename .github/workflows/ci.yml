@@ -48,11 +48,13 @@ jobs:
       - name: Install package
         run: cmake --install build/vs2022-x64 --config ${{ matrix.config }} --prefix "${{ runner.temp }}/dai"
 
-      - name: Package smoke test (out-of-tree consumer)
+      - name: Independent consumer (find_package against the installed package)
         run: |
-          cmake -S library/tests/consumer -B "${{ runner.temp }}/consumer" -G "Visual Studio 17 2022" -A x64 -DDAI_PREFIX="${{ runner.temp }}/dai"
+          cmake -S packaging/consumer-check -B "${{ runner.temp }}/consumer" -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="${{ runner.temp }}/dai"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build "${{ runner.temp }}/consumer" --config ${{ matrix.config }}
-          & "${{ runner.temp }}/consumer/${{ matrix.config }}/consumer.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "${{ runner.temp }}/consumer/${{ matrix.config }}/dai_consumer_check.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload test log on failure

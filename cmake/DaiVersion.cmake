@@ -1,0 +1,17 @@
+# DaiVersion.cmake - the single source of the DAI version is library/include/dai/Version.h.
+# Sets DAI_VERSION (e.g. 1.0.0) and fails if the header's fields disagree.
+set(_dai_version_header "${CMAKE_CURRENT_LIST_DIR}/../library/include/dai/Version.h")
+file(READ "${_dai_version_header}" _dai_version_text)
+foreach(part IN ITEMS Major Minor Patch)
+    if(NOT _dai_version_text MATCHES "kVersion${part} = ([0-9]+);")
+        message(FATAL_ERROR "DaiVersion: kVersion${part} not found in ${_dai_version_header}")
+    endif()
+    set(_dai_version_${part} "${CMAKE_MATCH_1}")
+endforeach()
+if(NOT _dai_version_text MATCHES "kVersionString = \"([^\"]+)\";")
+    message(FATAL_ERROR "DaiVersion: kVersionString not found in ${_dai_version_header}")
+endif()
+set(DAI_VERSION "${_dai_version_Major}.${_dai_version_Minor}.${_dai_version_Patch}")
+if(NOT CMAKE_MATCH_1 STREQUAL DAI_VERSION)
+    message(FATAL_ERROR "DaiVersion: kVersionString \"${CMAKE_MATCH_1}\" does not match ${DAI_VERSION}")
+endif()

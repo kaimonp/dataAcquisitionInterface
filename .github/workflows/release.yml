@@ -1,0 +1,92 @@
+# Builds, tests, packages and verifies a dai release.
+#
+#   Run manually (Actions -> Release -> Run workflow): a dry run. It produces
+#   the package as a workflow artifact but publishes nothing. Use this to
+#   inspect the exact zip before tagging.
+#
+#   Push a tag vX.Y.Z: the same steps, then a GitHub release named
+#   "dai X.Y.Z" with the zip and its SHA-256 attached. The tag must match
+#   library/include/dai/Version.h, and every test must pass first.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create the GitHub release (tag runs only)
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      DAI_TEST_TIMING_SCALE: "3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version and check the tag
+        run: |
+          $header = Get-Content library/include/dai/Version.h -Raw
+          if ($header -notmatch 'kVersionString = "([^"]+)"') { throw "kVersionString not found" }
+          $version = $Matches[1]
+          "DAI_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$version") {
+            throw "Tag ${{ github.ref_name }} does not match Version.h ($version)"
+          }
+          Write-Host "dai $version (${{ github.ref_type }} ${{ github.ref_name }})"
+
+      - name: Configure (warnings as errors)
+        run: cmake --preset vs2022-x64 -DDAI_WARNINGS_AS_ERRORS=ON
+
+      - name: Build Debug and Release
+        run: |
+          cmake --build --preset debug --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Debug and Release
+        run: |
+          ctest --preset debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --preset release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        run: ./packaging/package.ps1 -BuildDir build/vs2022-x64 -OutDir dist
+
+      - name: Verify the package (fresh extract + independent consumer, Debug and Release)
+        run: ./packaging/verify-package.ps1 -Zip "dist/dai-${{ env.DAI_VERSION }}-windows-x64.zip" -WorkDir "${{ runner.temp }}/verify"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dai-${{ env.DAI_VERSION }}-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = Get-Content CHANGELOG.md -Raw
+          $section = [regex]::Match($notes, "(?ms)^## \[$([regex]::Escape($env:DAI_VERSION))\].*?(?=^## \[|\z)").Value
+          if (-not $section) { throw "CHANGELOG.md has no section for $env:DAI_VERSION" }
+          $section | Out-File -FilePath release-notes.md -Encoding utf8
+          gh release create "${{ github.ref_name }}" `
+            "dist/dai-$env:DAI_VERSION-windows-x64.zip" "dist/dai-$env:DAI_VERSION-windows-x64.zip.sha256" `
+            --title "dai $env:DAI_VERSION" --notes-file release-notes.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-test-logs
+          path: build/vs2022-x64/Testing/Temporary/LastTest*.log
+          if-no-files-found: ignore

@@ -1,4 +1,4 @@
-# Module G - Unified library (dai.lib).
+# Module G - Unified library (dai.lib) and its installable package.
 #
 # One static library containing Modules A-F plus the AcquisitionSession facade.
 # The sources are collected from the module targets themselves, so the unified
@@ -10,12 +10,18 @@
 cmake_minimum_required(VERSION 3.21)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(dai LANGUAGES CXX VERSION 1.0.0)
+    if(POLICY CMP0141)
+        cmake_policy(SET CMP0141 NEW)
+    endif()
+    include(${CMAKE_CURRENT_LIST_DIR}/../cmake/DaiVersion.cmake)
+    project(dai LANGUAGES CXX VERSION ${DAI_VERSION})
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     enable_testing()
+elseif(NOT DEFINED DAI_VERSION)
+    include(${CMAKE_CURRENT_LIST_DIR}/../cmake/DaiVersion.cmake)
 endif()
 
 set(DAI_ROOT ${CMAKE_CURRENT_LIST_DIR}/..)
@@ -56,7 +62,11 @@ add_library(dai STATIC
     include/dai/dai.h
 )
 add_library(dai::dai ALIAS dai)
-set_target_properties(dai PROPERTIES OUTPUT_NAME dai)
+# dai.lib (Release) and daid.lib (Debug) can live side by side in one package.
+# Debug information is embedded in the library (/Z7), so consumers get full
+# symbols for dai code and there is no separate .pdb to ship or lose.
+set_target_properties(dai PROPERTIES OUTPUT_NAME dai DEBUG_POSTFIX d
+                      MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
 
 set(DAI_PUBLIC_INCLUDE_DIRS ${DAI_ROOT}/common/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 foreach(module IN LISTS DAI_MODULES)
@@ -65,9 +75,49 @@ endforeach()
 target_include_directories(dai
     PUBLIC  "$<BUILD_INTERFACE:${DAI_PUBLIC_INCLUDE_DIRS}>" $<INSTALL_INTERFACE:include>
     PRIVATE ${DAI_ROOT}/common/win32/include)
+target_compile_features(dai PUBLIC cxx_std_17)
+# The project's build settings (dai_common) and private helpers apply inside
+# this build only; installed consumers get just headers, C++17 and winmm.
 # winmm: timeBeginPeriod (Module E). Everything else is in kernel32.
-target_link_libraries(dai PUBLIC dai_common PRIVATE dai_common_win32 winmm)
+# (The private Win32 helpers are reached through the PRIVATE include directory above.)
+target_link_libraries(dai
+    PUBLIC  $<BUILD_INTERFACE:dai_common>
+    PRIVATE winmm)
 
+# ------------------------------------------------------------------ public header checks
+# Compiled the way an outside consumer compiles: public include directories
+# only, none of this project's definitions (no NOMINMAX, UNICODE, ...).
+#   - every public header on its own (self-contained),
+#   - dai/dai.h after a raw <windows.h> (min/max macros active), ANSI and UNICODE,
+#   - dai/dai.h before <windows.h>.
+set(DAI_HEADER_CHECK_DIR ${CMAKE_CURRENT_BINARY_DIR}/header_check)
+set(DAI_HEADER_CHECK_SOURCES)
+foreach(include_dir IN LISTS DAI_PUBLIC_INCLUDE_DIRS)
+    file(GLOB_RECURSE headers RELATIVE ${include_dir} CONFIGURE_DEPENDS ${include_dir}/dai/*.h)
+    foreach(header IN LISTS headers)
+        string(MAKE_C_IDENTIFIER "${header}" header_id)
+        set(check_file ${DAI_HEADER_CHECK_DIR}/self_${header_id}.cpp)
+        file(CONFIGURE OUTPUT ${check_file} CONTENT "#include \"${header}\"\n#include \"${header}\" // include guard\n")
+        list(APPEND DAI_HEADER_CHECK_SOURCES ${check_file})
+    endforeach()
+endforeach()
+file(CONFIGURE OUTPUT ${DAI_HEADER_CHECK_DIR}/windows_first_ansi.cpp
+     CONTENT "#include <windows.h>\n#include \"dai/dai.h\"\n")
+file(CONFIGURE OUTPUT ${DAI_HEADER_CHECK_DIR}/windows_first_unicode.cpp
+     CONTENT "#define UNICODE\n#define _UNICODE\n#include <windows.h>\n#include \"dai/dai.h\"\n")
+file(CONFIGURE OUTPUT ${DAI_HEADER_CHECK_DIR}/windows_after.cpp
+     CONTENT "#include \"dai/dai.h\"\n#include <windows.h>\n")
+list(APPEND DAI_HEADER_CHECK_SOURCES ${DAI_HEADER_CHECK_DIR}/windows_first_ansi.cpp
+     ${DAI_HEADER_CHECK_DIR}/windows_first_unicode.cpp ${DAI_HEADER_CHECK_DIR}/windows_after.cpp)
+
+add_library(dai_header_check OBJECT ${DAI_HEADER_CHECK_SOURCES})
+target_include_directories(dai_header_check PRIVATE ${DAI_PUBLIC_INCLUDE_DIRS})
+target_compile_features(dai_header_check PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(dai_header_check PRIVATE /W4 /permissive- /utf-8 $<$<BOOL:${DAI_WARNINGS_AS_ERRORS}>:/WX>)
+endif()
+
+# ------------------------------------------------------------------ tests and example
 # The tests link ONLY the unified library (plus header-only test support),
 # proving dai.lib is self-contained.
 add_executable(UnifiedLibraryTests tests/UnifiedLibraryTests.cpp)
@@ -75,15 +125,34 @@ target_link_libraries(UnifiedLibraryTests PRIVATE dai dai_test_support)
 add_dependencies(UnifiedLibraryTests TestTarget)
 add_test(NAME UnifiedLibraryTests COMMAND UnifiedLibraryTests)
 
-# Example application (also links only dai).
 add_executable(MonitorTelemetry examples/MonitorTelemetry.cpp)
 target_link_libraries(MonitorTelemetry PRIVATE dai)
 
-# cmake --install <build> --prefix <dir> --config Release
-#   <dir>/lib/dai.lib, <dir>/include/dai/... (public headers only; no <windows.h> needed)
-install(TARGETS dai ARCHIVE DESTINATION lib)
+# ------------------------------------------------------------------ install / package
+# cmake --install <build> --config Release --prefix <dir>   (and again with --config Debug)
+#   <dir>/include/dai/...                 public headers only
+#   <dir>/lib/dai.lib, <dir>/lib/daid.lib Release (/MD), Debug (/MDd)
+#   <dir>/lib/cmake/dai/                  find_package(dai) support
+#   <dir>/README.md, BUILDINFO.txt        (LICENSE when the repository has one)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS dai EXPORT daiTargets ARCHIVE DESTINATION lib)
 install(DIRECTORY ${DAI_ROOT}/common/include/ ${CMAKE_CURRENT_SOURCE_DIR}/include/ DESTINATION include)
 foreach(module IN LISTS DAI_MODULES)
     install(DIRECTORY ${DAI_ROOT}/modules/${module}/include/ DESTINATION include)
 endforeach()
-install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/README.md DESTINATION .)
+
+install(EXPORT daiTargets NAMESPACE dai:: DESTINATION lib/cmake/dai FILE daiTargets.cmake)
+configure_package_config_file(${DAI_ROOT}/cmake/daiConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/daiConfig.cmake
+                              INSTALL_DESTINATION lib/cmake/dai)
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/daiConfigVersion.cmake
+                                 VERSION ${DAI_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/daiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/daiConfigVersion.cmake
+        DESTINATION lib/cmake/dai)
+
+configure_file(${DAI_ROOT}/cmake/BUILDINFO.txt.in ${CMAKE_CURRENT_BINARY_DIR}/BUILDINFO.txt @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/BUILDINFO.txt DESTINATION .)
+install(FILES ${DAI_ROOT}/packaging/README.md DESTINATION .)
+if(EXISTS ${DAI_ROOT}/LICENSE)
+    install(FILES ${DAI_ROOT}/LICENSE DESTINATION .)
+endif()

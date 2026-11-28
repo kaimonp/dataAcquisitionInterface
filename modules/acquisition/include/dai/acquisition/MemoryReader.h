@@ -132,7 +132,7 @@ template <typename T>
 Result<std::vector<T>> MemoryReader::readArray(Address address, std::size_t count) {
     static_assert(kReadableType<T>, "readArray<T>: T must be an integer, floating-point or enum type (not bool)");
     const std::size_t size =
-        count > std::numeric_limits<std::size_t>::max() / sizeof(T) ? std::numeric_limits<std::size_t>::max()
+        count > (std::numeric_limits<std::size_t>::max)() / sizeof(T) ? (std::numeric_limits<std::size_t>::max)()
                                                                      : count * sizeof(T);
     // Allocate only for sizes the reader will accept; readInto reports the rest.
     std::vector<T> values(size <= config_.maxReadSize ? count : 0);

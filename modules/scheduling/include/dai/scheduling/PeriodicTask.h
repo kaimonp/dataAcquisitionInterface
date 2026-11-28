@@ -74,7 +74,7 @@ public:
     // requestStop() and waits for the worker to finish. Timeout leaves the
     // task Stopping (the current run has not returned); call stop() again or
     // let the destructor join. Succeeds immediately when not running.
-    Result<void> stop(std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
+    Result<void> stop(std::chrono::milliseconds timeout = (std::chrono::milliseconds::max)());
 
     // Waits until at least `count` runs have completed in total.
     // Timeout on expiry; InvalidState if the worker ends first without reaching it.

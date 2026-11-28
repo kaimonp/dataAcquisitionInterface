@@ -380,8 +380,9 @@ with one job each for Debug and Release:
 2. Build everything: all modules, the unified library, the example and all
    test suites.
 3. `ctest`: all 9 suites.
-4. `cmake --install`, then build and run `library/tests/consumer`, an
-   out-of-tree project that uses only the installed package.
+4. `cmake --install`, then build and run `packaging/consumer-check`: an
+   independent application that uses only the installed package, through
+   `find_package(dai)`.
 5. On failure, upload the CTest log as an artifact.
 
 **Timing tolerance.** Shared runners are slower than a workstation, so CI sets
@@ -394,4 +395,37 @@ misattributed. Locally the scale defaults to 1. To reproduce CI:
 cmake -S . -B build\ci-local -G "Visual Studio 17 2022" -A x64 -DDAI_WARNINGS_AS_ERRORS=ON
 cmake --build build\ci-local --config Release --parallel
 $env:DAI_TEST_TIMING_SCALE = "3"; ctest --test-dir build\ci-local -C Release
+```
+
+## Releases
+
+Each release is a zip, `dai-<version>-windows-x64.zip`, with a `.sha256`
+file. It contains the public headers, `dai.lib` (Release), `daid.lib` (Debug),
+a CMake package (`find_package(dai)`) and `BUILDINFO.txt`. See
+`packaging/README.md` for the contents and the 1.x compatibility promise, and
+`CHANGELOG.md` for what changed.
+
+`.github/workflows/release.yml` builds, tests, packages and verifies a release:
+- **Run manually** (*Actions → Release → Run workflow*) for a dry run. It
+  produces the zip as a downloadable workflow artifact and publishes nothing.
+- **Push a tag `vX.Y.Z`** to run the same steps and then publish a GitHub
+  release with the zip, the checksum and the matching `CHANGELOG.md` section.
+  The tag must equal the version in `library/include/dai/Version.h`.
+
+Before every release it verifies the package itself, not the build tree. It
+extracts the zip into a fresh folder, then builds and runs
+`packaging/consumer-check` in Debug and Release using only `find_package`.
+
+Release procedure:
+1. Update `Version.h` and `CHANGELOG.md`. Push, and wait for **CI** to pass.
+2. Run the **Release** workflow manually. Download the artifact and inspect
+   it if you like.
+3. Tag the commit CI passed on, then push the tag:
+   `git tag -a v1.0.0 -m "dai 1.0.0"`, then `git push origin v1.0.0`.
+
+To build and verify a package locally:
+```powershell
+cmake --build --preset debug --parallel; cmake --build --preset release --parallel
+powershell -ExecutionPolicy Bypass -File packaging\package.ps1 -BuildDir build\vs2022-x64 -OutDir dist
+powershell -ExecutionPolicy Bypass -File packaging\verify-package.ps1 -Zip dist\dai-1.0.0-windows-x64.zip -WorkDir $env:TEMP\dai-verify
 ```
