@@ -37,6 +37,11 @@ enum class ErrorCode : std::uint32_t {
     MemoryInaccessible,    // No byte of the requested range could be read.
     PartialRead,           // Only part of the requested range could be read.
     ValidationFailed,      // Bytes were read but the value failed a validation check.
+    // Added for Module D (data interpretation). These never come from a memory
+    // read, so a code alone tells whether reading or interpreting failed.
+    InvalidLayout,         // A structure layout / field descriptor is inconsistent.
+    OutOfBounds,           // Interpretation would access bytes outside the supplied buffer.
+    MalformedData,         // Bytes are present but violate the layout's rules or constraints.
 };
 
 constexpr const char* toString(ErrorCode code) noexcept {
@@ -56,6 +61,9 @@ constexpr const char* toString(ErrorCode code) noexcept {
     case ErrorCode::MemoryInaccessible: return "MemoryInaccessible";
     case ErrorCode::PartialRead: return "PartialRead";
     case ErrorCode::ValidationFailed: return "ValidationFailed";
+    case ErrorCode::InvalidLayout: return "InvalidLayout";
+    case ErrorCode::OutOfBounds: return "OutOfBounds";
+    case ErrorCode::MalformedData: return "MalformedData";
     }
     return "Unknown";
 }

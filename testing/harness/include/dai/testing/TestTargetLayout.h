@@ -14,6 +14,13 @@
 
 namespace dai::testing::layout {
 
+// Version of the --serve protocol (manifest + commands). TargetSession refuses
+// a target that reports a different version. History:
+//   1  blocks, protect/commit/decommit/release/write/query/exit
+//   2  PROTOCOL and STRUCT manifest lines, "structs" and "live" blocks,
+//      live/kill/exit-after/info commands
+inline constexpr std::uint32_t kProtocolVersion = 2;
+
 // ------------------------------------------------------------------ blocks
 
 // A block made by one VirtualAlloc call with uniform attributes.
@@ -37,6 +44,11 @@ inline constexpr SimpleBlock kSimpleBlocks[] = {
     // address right after it is never mapped: a read crossing the end of this
     // page is a deterministic partial read.
     {"values", 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE},
+    // Documented structures from TestStructures.h (namespace structs below).
+    // One page in a 64 KiB granule: the next page is never mapped.
+    {"structs", 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE},
+    // One Telemetry record (TestStructures.h) updated by "live" commands.
+    {"live", 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE},
 };
 
 // "mixed": one reservation of kMixedPages pages (allocation protection
@@ -119,5 +131,17 @@ inline constexpr std::uint64_t kTailBytesFromEnd = 4;
 inline constexpr std::uint32_t kTailU32 = 0xCAFEBABE;
 
 } // namespace values
+
+// Contents of the "structs" block. All bytes not listed are zero.
+namespace structs {
+inline constexpr std::uint64_t kPlayersOffset = 0x000; // PlayerRecord[kPlayerCount] = makePlayer(0..7), packed
+inline constexpr std::uint32_t kPlayerCount = 8;
+inline constexpr std::uint64_t kWireOffset = 0x400;    // WireHeader, big-endian (wireHeaderBytes())
+} // namespace structs
+
+// Contents of the "live" block.
+namespace live {
+inline constexpr std::uint64_t kTelemetryOffset = 0; // Telemetry, initially tick 0 and consistent
+} // namespace live
 
 } // namespace dai::testing::layout

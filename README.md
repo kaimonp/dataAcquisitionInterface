@@ -8,8 +8,9 @@ library is assembled only after every module passes its tests.
 |---|---|
 | A: Process Management (`modules/process`) | 19/19 tests pass; interfaces frozen |
 | B: Memory Region Inspection (`modules/memory`) | 18/18 tests pass |
-| C: Memory Acquisition (`modules/acquisition`) | 21/21 tests pass; awaiting review |
-| D: Data Interpretation | Not started |
+| C: Memory Acquisition (`modules/acquisition`) | 21/21 tests pass |
+| D: Data Interpretation (`modules/interpretation`) | 16/16 tests pass; awaiting review |
+| K: Test Harness (`testing/harness`) | 11/11 self-tests + 9/9 pipeline tests pass; awaiting review |
 | E: Acquisition Scheduling | Not started |
 | F: Data Transport | Not started |
 
@@ -19,9 +20,12 @@ library is assembled only after every module passes its tests.
 CMakeLists.txt            Root build (all modules)
 CMakePresets.json         VS2022 x64 presets
 common/                   dai_common: header-only Result<T>/Error + shared build settings
-testing/TestTarget/       Controlled process used by every module's tests
-  include/dai/testing/    TestTargetLayout.h: documented layout and values (expected results)
-                          TestHarness.h: shared test framework + TargetSession (tests only)
+testing/harness/          Module K (see testing/harness/README.md)
+  target/                 TestTarget.exe: controlled process used by every test suite
+  include/dai/testing/    TestTargetLayout.h, TestStructures.h, TestLayouts.h (expected results)
+                          TestHarness.h: test framework + TargetSession (tests only)
+  tests/                  HarnessSelfTests.exe
+testing/integration/      PipelineTests.exe: A -> B -> C -> D on a live target
 modules/process/          Module A (see modules/process/README.md)
   include/dai/process/    Public headers
   src/                    Implementation + private Win32 helpers
@@ -30,6 +34,8 @@ modules/memory/           Module B (see modules/memory/README.md)
   tests/                  MemoryModuleTests.exe
 modules/acquisition/      Module C (see modules/acquisition/README.md)
   tests/                  AcquisitionModuleTests.exe
+modules/interpretation/   Module D (see modules/interpretation/README.md)
+  tests/                  InterpretationModuleTests.exe
 ```
 
 ## Visual Studio 2022 setup
@@ -71,7 +77,8 @@ cmake --build build\process --config Debug
 build\process\bin\Debug\ProcessModuleTests.exe
 ```
 The same works for `modules\memory` (`MemoryModuleTests.exe`) and
-`modules\acquisition` (`AcquisitionModuleTests.exe`).
+`modules\acquisition` (`AcquisitionModuleTests.exe`) and `modules\interpretation`
+(`InterpretationModuleTests.exe`).
 
 ### Settings applied to every target (via `dai_common`)
 C++17 (`/std:c++17`), `/permissive-`, `/W4`, `/utf-8`, `/Zc:__cplusplus`, and
@@ -133,7 +140,7 @@ Run `build\vs2022-x64\bin\Debug\MemoryModuleTests.exe` (same `--target` /
 
 ### How the expected results are made deterministic
 Each target-based test starts its own `TestTarget.exe --serve`, which:
-1. Allocates the blocks listed in `testing/TestTarget/include/dai/testing/TestTargetLayout.h`
+1. Allocates the blocks listed in `testing/harness/include/dai/testing/TestTargetLayout.h`
    with `VirtualAlloc`. The OS picks the addresses; nothing is hardcoded.
 2. Prints `REGION <name> <base> <pages>` for each block, then `READY`.
 3. Runs commands sent on stdin (`protect`, `commit`, `decommit`, `release`,
@@ -208,3 +215,53 @@ successful and deliberately invalid reads.
 | Access.HandleWithoutVmRead | Full handle; VM_READ-only handle | Query-only handle gives AccessDenied (error 5) |
 | Termination.ReadAfterExit | Read before exit | Typed, lenient and array reads give ProcessTerminated |
 | Statistics.ExactCounts | Exact counters for a scripted mix of reads | Reset clears counters and lastError |
+
+## Module D test procedure
+
+Run `build\vs2022-x64\bin\Debug\InterpretationModuleTests.exe`. Expected:
+`16 tests run, 16 passed, 0 failed`. Module D is pure computation, so no
+target process is started.
+
+The inputs are byte images of the structures documented in
+`testing/harness/include/dai/testing/TestStructures.h`:
+- `Vec3`: 12 bytes, alignment 4.
+- `PlayerRecord`: 80 bytes, alignment 8, with 4 bytes of interior padding and
+  7 bytes of tail padding.
+- `WireHeader`: 15 bytes, packed, big-endian.
+
+Their offsets, sizes and alignments are pinned with `static_assert` against
+the compiler's own layout. Byte images are written field by field, so padding
+contents are exact.
+
+| Test | Verifies | Expected |
+|---|---|---|
+| Primitive.LittleEndian | All primitive widths and an enum at unaligned offsets | Exact values |
+| Primitive.BigEndian | Integers, negative integers, float and double in big-endian | Exact values; LE/BE of the same bytes differ as expected |
+| Primitive.Bounds | Last fitting value; one byte over; offset overflow; empty or null buffer | OutOfBounds / InvalidArgument |
+| Primitive.Arrays | BE and LE uint16/int16 arrays | Exact vectors; count 0, too many and overflow rejected |
+| Layout.PlayerRecordAndPadding | Layout from `offsetof` values | Size 80, alignment 8, padding {28,4} and {73,7} |
+| Layout.Rejections | 23 invalid layouts (bounds, overlap, alignment, names, counts, strides, constraint misuse, overflow) | Each InvalidLayout, naming the field |
+| Layout.PackedAlignmentPolicy | Packed wire format | Accepted with AllowUnaligned; rejected under RequireNatural, naming the misaligned field |
+| Struct.PlayerRecord | Every field of three documented records, including nested Vec3, array and string | Exact values |
+| Struct.ByteOrder | Big-endian header; same bytes as LE; per-field override | Exact values in each mode |
+| Struct.Arrays | 5 packed records; stride 96 with filler; nested `points[3]` | Exact values; count 0, too many and stride too small rejected |
+| Struct.Bounds | 79-byte buffer; empty buffer; extra bytes | OutOfBounds / InvalidArgument / accepted |
+| Malformed.FieldsAndPadding | bool=2, wrong magic, out-of-range values, NaN, infinity in a nested field, bad array element, unterminated string, control character, non-zero padding | MalformedData with the exact field path; lenient settings accept |
+| Malformed.SourceAddress | Aligned and misaligned source addresses; stride misaligning element 1; packed layout | MalformedData only when misaligned under RequireNatural |
+| Value.Accessors | Kinds, no implicit conversions, 11 invalid paths, bytes | Exact |
+| Separation.RawAndInterpreted | Raw bytes unchanged; values survive the raw buffer being freed; error codes | Interpretation codes never overlap acquisition codes |
+| Reliability.RepeatedInterpretation | 200 interpretations of 16 records | Identical output each time |
+
+## Module K and pipeline test procedure
+
+```powershell
+build\vs2022-x64\bin\Debug\HarnessSelfTests.exe   # 11 tests: the target and harness themselves
+build\vs2022-x64\bin\Debug\PipelineTests.exe      # 9 tests: A -> B -> C -> D on a live target
+ctest --preset debug                                 # all 6 suites
+```
+
+The self-tests check the target's layout, contents, protocol, error replies,
+live telemetry and lifecycle using raw `ReadProcessMemory`, independent of
+every DAI module. The pipeline tests run the complete acquisition-to-
+interpretation path on a real process and check which stage reports each
+failure. Details: `testing/harness/README.md`.

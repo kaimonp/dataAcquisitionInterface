@@ -13,8 +13,10 @@
 //
 // --serve protocol (line-based, ASCII, one reply line per command):
 //   Startup output, after the pid line:
+//     PROTOCOL <version>                     layout::kProtocolVersion
 //     PAGESIZE <bytes>
 //     REGION <name> 0x<baseHex> <pages>      one line per block
+//     STRUCT <type> 0x<addressHex> <count> <stride>   documented structures
 //     READY
 //   Commands (page offsets and counts are relative to the named block;
 //   protections are hex PAGE_* values):
@@ -26,15 +28,26 @@
 //     write    <name> <offset> <hexbytes>     -> OK                 (memcpy; range must be writable)
 //     query    <name> <page>                  -> OK state=0x<hex> protect=0x<hex>  (own VirtualQuery)
 //     exit <code>                             -> OK, then the process exits with <code>
+//     kill <code>                             -> OK, then TerminateProcess(self, <code>) (abrupt)
+//     exit-after <ms> <code>                  -> OK; ExitProcess(<code>) after <ms> (commands keep working)
+//     info                                    -> OK protocol=<v> pid=<pid>
+//     live step <n>                           -> OK tick=<t>   (n Telemetry updates now; not while running)
+//     live start <ms>                         -> OK            (update every <ms>, 1..10000, on a thread)
+//     live stop                               -> OK tick=<t>
+//     live status                             -> OK running=<0|1> tick=<t>
+//   While "live" runs, protect/decommit/release of the live block are refused.
 //   <offset> is a byte offset from the block base; <hexbytes> is an even-length
 //   hex string written in order (e.g. 44332211 stores the uint32 0x11223344).
 //   Failures reply:  ERR <win32-error> <description>
 //   End of stdin (the parent closed the pipe or exited) ends the process.
 
+#include "dai/testing/TestStructures.h"
 #include "dai/testing/TestTargetLayout.h"
 
 #include <windows.h>
+#include <timeapi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +63,7 @@
 namespace {
 
 namespace layout = dai::testing::layout;
+namespace structures = dai::testing::structures;
 
 struct Block {
     std::string name;
@@ -129,6 +143,16 @@ bool buildLayout(std::vector<Block>& blocks, std::size_t pageSize) {
             fillPattern(bytes, 0, spec.pages * pageSize, layout::kPatternSeedDynamic);
         } else if (name == "values") {
             fillValues(bytes, pageSize);
+        } else if (name == "structs") {
+            for (std::uint32_t i = 0; i < layout::structs::kPlayerCount; ++i) {
+                structures::writePlayer(bytes + layout::structs::kPlayersOffset + i * sizeof(structures::PlayerRecord),
+                                        structures::makePlayer(static_cast<int>(i)));
+            }
+            const std::vector<std::uint8_t> wire = structures::wireHeaderBytes();
+            std::memcpy(bytes + layout::structs::kWireOffset, wire.data(), wire.size());
+        } else if (name == "live") {
+            const structures::Telemetry initial = structures::initialTelemetry();
+            std::memcpy(bytes + layout::live::kTelemetryOffset, &initial, sizeof(initial));
         }
     }
 
@@ -208,18 +232,151 @@ Block* findBlock(std::vector<Block>& blocks, const std::string& name) {
     return nullptr;
 }
 
+// Rewrites the Telemetry record with the sequence-lock protocol documented in
+// TestStructures.h, either on request (step) or periodically on a thread.
+class LiveUpdater {
+public:
+    explicit LiveUpdater(std::uint8_t* blockBase)
+        : telemetry_(reinterpret_cast<volatile structures::Telemetry*>(blockBase + layout::live::kTelemetryOffset)) {}
+    ~LiveUpdater() { stop(); }
+    LiveUpdater(const LiveUpdater&) = delete;
+    LiveUpdater& operator=(const LiveUpdater&) = delete;
+
+    bool running() const { return thread_.joinable(); }
+    std::uint64_t tick() const { return tick_.load(); }
+
+    void step(std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i) {
+            publish(tick_.load() + 1);
+        }
+    }
+
+    // Raises this process's timer resolution to 1 ms while running, so short
+    // intervals are honoured (the default resolution is ~15.6 ms). On Windows 11
+    // the setting affects only this process.
+    void start(DWORD intervalMs) {
+        ::timeBeginPeriod(1);
+        stopRequested_ = false;
+        thread_ = std::thread([this, intervalMs] {
+            while (!stopRequested_.load()) {
+                ::Sleep(intervalMs);
+                if (stopRequested_.load()) {
+                    break;
+                }
+                publish(tick_.load() + 1);
+            }
+        });
+    }
+
+    void stop() {
+        if (running()) {
+            stopRequested_ = true;
+            thread_.join();
+            ::timeEndPeriod(1);
+        }
+    }
+
+private:
+    void publish(std::uint64_t tick) {
+        volatile structures::Telemetry* telemetry = telemetry_;
+        const std::uint64_t odd = telemetry->sequence + 1;
+        telemetry->sequence = odd;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const double value = structures::telemetryValue(tick);
+        telemetry->tick = tick;
+        telemetry->value = value;
+        telemetry->checksum = structures::telemetryChecksum(tick, value);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        telemetry->sequenceEnd = odd + 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        telemetry->sequence = odd + 1;
+        tick_.store(tick);
+    }
+
+    volatile structures::Telemetry* telemetry_;
+    std::atomic<std::uint64_t> tick_{0};
+    std::atomic<bool> stopRequested_{false};
+    std::thread thread_;
+};
+
 struct CommandOutcome {
     std::string reply;
     bool exitRequested = false;
     int exitCode = 0;
+    bool killRequested = false;
 };
 
-CommandOutcome handleCommand(const std::string& line, std::vector<Block>& blocks, std::size_t pageSize) {
+CommandOutcome handleLive(std::istringstream& input, LiveUpdater& live) {
+    std::string action;
+    input >> action;
+    if (action == "status") {
+        return {"OK running=" + std::string(live.running() ? "1" : "0") + " tick=" + std::to_string(live.tick())};
+    }
+    if (action == "stop") {
+        live.stop();
+        return {"OK tick=" + std::to_string(live.tick())};
+    }
+    if (action == "step") {
+        std::uint64_t count = 0;
+        if (!(input >> count) || count == 0 || count > 1000000) {
+            return {errorReply(ERROR_INVALID_PARAMETER, "usage: live step <1..1000000>")};
+        }
+        if (live.running()) {
+            return {errorReply(ERROR_BUSY, "live updates are running; stop them first")};
+        }
+        live.step(count);
+        return {"OK tick=" + std::to_string(live.tick())};
+    }
+    if (action == "start") {
+        DWORD intervalMs = 0;
+        if (!(input >> intervalMs) || intervalMs == 0 || intervalMs > 10000) {
+            return {errorReply(ERROR_INVALID_PARAMETER, "usage: live start <1..10000 ms>")};
+        }
+        if (live.running()) {
+            return {errorReply(ERROR_BUSY, "live updates are already running")};
+        }
+        live.start(intervalMs);
+        return {"OK"};
+    }
+    return {errorReply(ERROR_INVALID_PARAMETER, "usage: live step|start|stop|status")};
+}
+
+CommandOutcome handleCommand(const std::string& line, std::vector<Block>& blocks, std::size_t pageSize,
+                             LiveUpdater& live) {
     std::istringstream input(line);
     std::string command;
     input >> command;
 
     if (command == "ping") {
+        return {"OK"};
+    }
+    if (command == "info") {
+        return {"OK protocol=" + std::to_string(layout::kProtocolVersion) +
+                " pid=" + std::to_string(::GetCurrentProcessId())};
+    }
+    if (command == "live") {
+        return handleLive(input, live);
+    }
+    if (command == "kill") {
+        UINT code = 0;
+        if (!(input >> code)) {
+            return {errorReply(ERROR_INVALID_PARAMETER, "usage: kill <code>")};
+        }
+        CommandOutcome outcome{"OK"};
+        outcome.killRequested = true;
+        outcome.exitCode = static_cast<int>(code);
+        return outcome;
+    }
+    if (command == "exit-after") {
+        DWORD delayMs = 0;
+        UINT code = 0;
+        if (!(input >> delayMs >> code)) {
+            return {errorReply(ERROR_INVALID_PARAMETER, "usage: exit-after <ms> <code>")};
+        }
+        std::thread([delayMs, code] {
+            ::Sleep(delayMs);
+            ::ExitProcess(code);
+        }).detach();
         return {"OK"};
     }
     if (command == "exit") {
@@ -235,6 +392,10 @@ CommandOutcome handleCommand(const std::string& line, std::vector<Block>& blocks
     Block* block = findBlock(blocks, name);
     if (block == nullptr) {
         return {errorReply(ERROR_INVALID_PARAMETER, "unknown block '" + name + "'")};
+    }
+    if (name == "live" && live.running() &&
+        (command == "protect" || command == "decommit" || command == "release")) {
+        return {errorReply(ERROR_BUSY, "live updates are running; stop them first")};
     }
 
     if (command == "release") {
@@ -321,12 +482,30 @@ int serve(unsigned long exitAfterMs, unsigned long exitCode) {
         return 3;
     }
 
+    std::cout << "PROTOCOL " << layout::kProtocolVersion << '\n';
     std::cout << "PAGESIZE " << pageSize << '\n';
+    std::uint8_t* structsBase = nullptr;
+    std::uint8_t* liveBase = nullptr;
     for (const Block& block : blocks) {
         std::cout << "REGION " << block.name << ' ' << hex(reinterpret_cast<std::uintptr_t>(block.base)) << ' '
                   << block.pages << '\n';
+        if (block.name == "structs") {
+            structsBase = block.base;
+        } else if (block.name == "live") {
+            liveBase = block.base;
+        }
     }
+    const auto structLine = [](const char* type, const std::uint8_t* address, std::uint32_t count, std::size_t stride) {
+        std::cout << "STRUCT " << type << ' ' << hex(reinterpret_cast<std::uintptr_t>(address)) << ' ' << count << ' '
+                  << stride << '\n';
+    };
+    structLine("PlayerRecord", structsBase + layout::structs::kPlayersOffset, layout::structs::kPlayerCount,
+               sizeof(structures::PlayerRecord));
+    structLine("WireHeader", structsBase + layout::structs::kWireOffset, 1, sizeof(structures::WireHeader));
+    structLine("Telemetry", liveBase + layout::live::kTelemetryOffset, 1, sizeof(structures::Telemetry));
     std::cout << "READY" << std::endl;
+
+    LiveUpdater live{liveBase};
 
     if (exitAfterMs != 0) {
         std::thread([exitAfterMs, exitCode] {
@@ -343,8 +522,11 @@ int serve(unsigned long exitAfterMs, unsigned long exitCode) {
         if (line.empty()) {
             continue;
         }
-        const CommandOutcome outcome = handleCommand(line, blocks, pageSize);
+        const CommandOutcome outcome = handleCommand(line, blocks, pageSize, live);
         std::cout << outcome.reply << std::endl;
+        if (outcome.killRequested) {
+            ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(outcome.exitCode));
+        }
         if (outcome.exitRequested) {
             return outcome.exitCode;
         }

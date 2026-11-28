@@ -15,8 +15,8 @@ endif()
 if(NOT TARGET dai_common)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../common ${CMAKE_BINARY_DIR}/common)
 endif()
-if(NOT TARGET TestTarget)
-    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../testing/TestTarget ${CMAKE_BINARY_DIR}/TestTarget)
+if(NOT TARGET dai_test_support)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../testing/harness ${CMAKE_BINARY_DIR}/harness)
 endif()
 
 add_library(dai_process STATIC

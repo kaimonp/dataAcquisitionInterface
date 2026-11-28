@@ -1,9 +1,11 @@
-// TestHarness.h - Minimal shared test framework for DAI module tests.
+// TestHarness.h - Module K: shared test framework and TestTarget driver.
 //
 // Header-only, test code only (never linked into a module library). Provides:
-//   - TestContext plus the CHECK / REQUIRE / REQUIRE_OK macros,
+//   - TestContext plus the CHECK / REQUIRE / REQUIRE_OK / REQUIRE_ERROR macros,
 //   - runTests(): the common main loop (--target, --filter),
-//   - TargetSession: TestTarget.exe --serve driven over stdin/stdout pipes,
+//   - TargetSession: TestTarget.exe --serve driven over stdin/stdout pipes, with
+//     protocol-version check, block and structure addresses from the manifest,
+//     typed command results and a transcript of every exchanged line,
 //   - START_TARGET / TARGET_COMMAND helpers.
 #pragma once
 
@@ -13,15 +15,21 @@
 #include <windows.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace dai::testing {
 
@@ -130,6 +138,23 @@ struct TargetBlock {
     std::uint32_t pages = 0;
 };
 
+// A documented structure (TestStructures.h) placed in the target: `count`
+// elements, `stride` bytes apart, starting at `address`.
+struct TargetStruct {
+    std::uint64_t address = 0;
+    std::uint32_t count = 0;
+    std::uint32_t stride = 0;
+};
+
+struct LaunchOptions {
+    // Safety cap passed as --exit-after-ms; 0 = no cap.
+    DWORD exitAfterMs = 60000;
+    // How long to wait for READY.
+    DWORD readyTimeoutMs = 10000;
+    // How long to wait for each command reply.
+    DWORD replyTimeoutMs = 10000;
+};
+
 // Rights a consumer of Modules B/C holds: region queries + memory reads.
 inline constexpr DWORD kInspectAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
 
@@ -137,6 +162,11 @@ inline constexpr DWORD kInspectAccess = PROCESS_QUERY_INFORMATION | PROCESS_VM_R
 class TargetSession {
 public:
     static std::unique_ptr<TargetSession> launch(const std::wstring& executable, std::string& error) {
+        return launch(executable, LaunchOptions{}, error);
+    }
+
+    static std::unique_ptr<TargetSession> launch(const std::wstring& executable, const LaunchOptions& options,
+                                                 std::string& error) {
         SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
         HANDLE rawOutRead = nullptr, rawOutWrite = nullptr, rawInRead = nullptr, rawInWrite = nullptr;
         if (!::CreatePipe(&rawOutRead, &rawOutWrite, &inheritable, 0)) {
@@ -160,24 +190,31 @@ public:
         startup.hStdOutput = outWrite.get();
         startup.hStdError = outWrite.get();
         PROCESS_INFORMATION info{};
-        std::wstring commandLine = L"\"" + executable + L"\" --serve --exit-after-ms 60000";
+        std::wstring commandLine =
+            L"\"" + executable + L"\" --serve --exit-after-ms " + std::to_wstring(options.exitAfterMs);
         if (!::CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                               nullptr, nullptr, &startup, &info)) {
             error = "CreateProcessW failed: " + std::to_string(::GetLastError());
             return nullptr;
         }
 
+        // Only the child may hold these ends; otherwise the output pipe never
+        // reports end-of-file and the reader thread could not finish.
+        inRead.reset();
+        outWrite.reset();
+
         auto session = std::unique_ptr<TargetSession>(new TargetSession());
+        session->replyTimeoutMs_ = options.replyTimeoutMs;
         session->process_.reset(info.hProcess);
         ::CloseHandle(info.hThread);
         session->pid_ = info.dwProcessId;
         session->stdinWrite_ = std::move(inWrite);
         session->stdoutRead_ = std::move(outRead);
-        // inRead / outWrite close here; only the child holds them now.
+        session->startReader();
 
         std::string line;
         for (;;) {
-            if (!session->readLine(line, 10000, error)) {
+            if (!session->readLine(line, options.readyTimeoutMs, error)) {
                 error = "waiting for READY: " + error;
                 return nullptr;
             }
@@ -187,7 +224,14 @@ public:
             if (keyword == "READY") {
                 break;
             }
-            if (keyword == "PAGESIZE") {
+            if (keyword == "PROTOCOL") {
+                input >> session->protocol_;
+                if (session->protocol_ != layout::kProtocolVersion) {
+                    error = "target speaks protocol " + std::to_string(session->protocol_) + ", harness expects " +
+                            std::to_string(layout::kProtocolVersion) + " (rebuild TestTarget)";
+                    return nullptr;
+                }
+            } else if (keyword == "PAGESIZE") {
                 input >> session->pageSize_;
             } else if (keyword == "REGION") {
                 std::string name, baseText;
@@ -195,12 +239,23 @@ public:
                 input >> name >> baseText >> block.pages;
                 block.base = std::stoull(baseText, nullptr, 16);
                 session->blocks_[name] = block;
+            } else if (keyword == "STRUCT") {
+                std::string type, addressText;
+                TargetStruct placed;
+                input >> type >> addressText >> placed.count >> placed.stride;
+                placed.address = std::stoull(addressText, nullptr, 16);
+                session->structs_[type] = placed;
             } else if (keyword == "ERR") {
                 error = "target failed to build its layout: " + line;
                 return nullptr;
             }
         }
-        if (session->pageSize_ == 0 || session->blocks_.size() != std::size(layout::kSimpleBlocks) + 1) {
+        if (session->protocol_ == 0) {
+            error = "target sent no PROTOCOL line (protocol 1 target; rebuild TestTarget)";
+            return nullptr;
+        }
+        if (session->pageSize_ == 0 || session->blocks_.size() != std::size(layout::kSimpleBlocks) + 1 ||
+            session->structs_.size() != 3) {
             error = "incomplete manifest from target";
             return nullptr;
         }
@@ -213,12 +268,17 @@ public:
             ::TerminateProcess(process_.get(), 1);
             ::WaitForSingleObject(process_.get(), 5000);
         }
+        // The process is gone, so its output pipe is broken and the reader ends.
+        if (reader_.joinable()) {
+            reader_.join();
+        }
     }
 
     TargetSession(const TargetSession&) = delete;
     TargetSession& operator=(const TargetSession&) = delete;
 
     DWORD pid() const { return pid_; }
+    std::uint32_t protocol() const { return protocol_; }
     std::uint32_t pageSize() const { return pageSize_; }
     std::uint64_t pages(std::uint64_t count) const { return count * pageSize_; }
 
@@ -227,20 +287,76 @@ public:
         return found == blocks_.end() ? TargetBlock{} : found->second;
     }
 
+    TargetStruct structure(const std::string& type) const {
+        const auto found = structs_.find(type);
+        return found == structs_.end() ? TargetStruct{} : found->second;
+    }
+
     // Sends one command and returns the reply line (or an empty string with `error` set).
     std::string command(const std::string& line, std::string& error) {
+        transcript_.push_back("> " + line);
+        if (!stdinWrite_) {
+            error = "target input is closed";
+            return {};
+        }
         const std::string text = line + "\n";
         DWORD written = 0;
         if (!::WriteFile(stdinWrite_.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
             written != text.size()) {
             error = "WriteFile to target failed: " + std::to_string(::GetLastError());
+            transcript_.push_back("! " + error);
             return {};
         }
         std::string reply;
-        if (!readLine(reply, 10000, error)) {
+        if (!readLine(reply, replyTimeoutMs_, error)) {
+            transcript_.push_back("! " + error);
             return {};
         }
+        transcript_.push_back("< " + reply);
         return reply;
+    }
+
+    // Typed variant: the text after "OK" on success. An "ERR <code> <text>"
+    // reply becomes SystemError carrying the target's Win32 code; a transport
+    // problem (pipe closed, timeout) becomes SystemError with code 0.
+    Result<std::string> send(const std::string& line) {
+        std::string error;
+        const std::string reply = command(line, error);
+        if (reply.rfind("OK", 0) == 0) {
+            return reply.size() > 3 ? reply.substr(3) : std::string{};
+        }
+        if (reply.rfind("ERR ", 0) == 0) {
+            std::istringstream input(reply.substr(4));
+            std::uint32_t code = 0;
+            input >> code;
+            std::string text;
+            std::getline(input, text);
+            return Error{ErrorCode::SystemError, code, "target refused '" + line + "':" + text};
+        }
+        return Error{ErrorCode::SystemError, 0,
+                     "no reply to '" + line + "': " + (reply.empty() ? error : "unexpected '" + reply + "'")};
+    }
+
+    // Closes the target's stdin; a serving target then exits with its exit code.
+    void closeInput() { stdinWrite_.reset(); }
+
+    // Exit code once the process has exited; empty while it runs.
+    std::optional<DWORD> exitCode() const {
+        DWORD code = 0;
+        if (!process_ || !::GetExitCodeProcess(process_.get(), &code) || code == STILL_ACTIVE) {
+            return std::nullopt;
+        }
+        return code;
+    }
+
+    // Every command sent ("> "), reply received ("< ") and failure ("! ").
+    const std::vector<std::string>& transcript() const { return transcript_; }
+    std::string transcriptText() const {
+        std::string text;
+        for (const std::string& line : transcript_) {
+            text += "      " + line + "\n";
+        }
+        return text;
     }
 
     bool waitForExit(DWORD timeoutMs) const {
@@ -253,49 +369,69 @@ public:
 private:
     TargetSession() = default;
 
-    bool readLine(std::string& line, DWORD timeoutMs, std::string& error) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        for (;;) {
-            const auto newline = buffer_.find('\n');
-            if (newline != std::string::npos) {
-                line = buffer_.substr(0, newline);
-                buffer_.erase(0, newline + 1);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                return true;
-            }
-            DWORD available = 0;
-            if (!::PeekNamedPipe(stdoutRead_.get(), nullptr, 0, nullptr, &available, nullptr)) {
-                error = "target pipe closed (error " + std::to_string(::GetLastError()) + ")";
-                return false;
-            }
-            if (available > 0) {
-                char chunk[4096];
+    // A dedicated thread blocks on the output pipe and queues complete lines,
+    // so a reply is seen as soon as it arrives (no polling, no timer-resolution
+    // delay) and readLine can still time out.
+    void startReader() {
+        reader_ = std::thread([this] {
+            char chunk[4096];
+            std::string partial;
+            for (;;) {
                 DWORD read = 0;
-                const DWORD toRead = available < sizeof(chunk) ? available : static_cast<DWORD>(sizeof(chunk));
-                if (!::ReadFile(stdoutRead_.get(), chunk, toRead, &read, nullptr)) {
-                    error = "ReadFile from target failed: " + std::to_string(::GetLastError());
-                    return false;
+                if (!::ReadFile(stdoutRead_.get(), chunk, sizeof(chunk), &read, nullptr) || read == 0) {
+                    break; // ERROR_BROKEN_PIPE: the target closed its output (exited).
                 }
-                buffer_.append(chunk, read);
-                continue;
+                partial.append(chunk, read);
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto newline = partial.find('\n'); newline != std::string::npos; newline = partial.find('\n')) {
+                    std::string line = partial.substr(0, newline);
+                    partial.erase(0, newline + 1);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    lines_.push_back(std::move(line));
+                }
+                available_.notify_all();
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
-                error = "timed out waiting for target output";
-                return false;
-            }
-            ::Sleep(2);
+            std::lock_guard<std::mutex> lock(mutex_);
+            outputClosed_ = true;
+            available_.notify_all();
+        });
+    }
+
+    bool readLine(std::string& line, DWORD timeoutMs, std::string& error) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const bool ready = available_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                               [this] { return !lines_.empty() || outputClosed_; });
+        if (!ready) {
+            error = "timed out after " + std::to_string(timeoutMs) + " ms waiting for target output";
+            return false;
         }
+        if (lines_.empty()) {
+            error = "target output closed (process exited)";
+            return false;
+        }
+        line = std::move(lines_.front());
+        lines_.pop_front();
+        return true;
     }
 
     ScopedHandle process_;
     ScopedHandle stdinWrite_;
     ScopedHandle stdoutRead_;
     DWORD pid_ = 0;
+    std::uint32_t protocol_ = 0;
     std::uint32_t pageSize_ = 0;
+    DWORD replyTimeoutMs_ = 10000;
     std::map<std::string, TargetBlock> blocks_;
-    std::string buffer_;
+    std::map<std::string, TargetStruct> structs_;
+    std::vector<std::string> transcript_;
+
+    std::thread reader_;
+    std::mutex mutex_;
+    std::condition_variable available_;
+    std::deque<std::string> lines_; // Guarded by mutex_.
+    bool outputClosed_ = false;     // Guarded by mutex_.
 };
 
 // ------------------------------------------------------------------ runner
@@ -409,7 +545,8 @@ inline int runTests(const char* title, const TestCase* begin, const TestCase* en
         reply = (session)->command(text, commandError_);                           \
         if (reply.rfind("OK", 0) != 0) {                                           \
             (ctx).fail(std::string("target command '") + (text) + "' failed: " +   \
-                       (reply.empty() ? commandError_ : reply));                   \
+                       (reply.empty() ? commandError_ : reply) + "\n    transcript:\n" + \
+                       (session)->transcriptText());                               \
             return;                                                                \
         }                                                                          \
     }
