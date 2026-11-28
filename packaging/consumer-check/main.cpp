@@ -221,6 +221,12 @@ int runParent(const std::wstring& self) {
         }
         last = next->sequence();
     }
+    // The channel closes during the 5th failed run; that run is counted by the
+    // task only after it returns. stop() waits for the worker, so the status
+    // read afterwards is final (no run in flight).
+    if (auto stopped = session.value()->stop(); !stopped) {
+        return failed("target exit", "stop: " + stopped.error().describe());
+    }
     const dai::SessionStatus status = session.value()->status();
     const dai::PointStatus& p = status.points.front();
     // Exactly 5 consecutive ProcessTerminated runs, coalesced into one failure
@@ -229,11 +235,16 @@ int runParent(const std::wstring& self) {
     if (status.process.state != dai::process::ConnectionState::Terminated || status.process.exitCode != 7u ||
         !p.stoppedByFailures || !terminatedFailures || p.task.consecutiveFailures != 5u ||
         p.channel.consecutiveFailures != 5u || p.channel.failuresSuppressed < 4u) {
-        return failed("target exit", "unexpected status after the target exited");
+        return failed("target exit",
+                      std::string("process ") + dai::process::toString(status.process.state) + " exit " +
+                          (status.process.exitCode ? std::to_string(*status.process.exitCode) : std::string("none")) +
+                          ", stoppedByFailures " + (p.stoppedByFailures ? "yes" : "no") + ", task lastError " +
+                          (p.task.lastError ? p.task.lastError->describe() : std::string("none")) +
+                          ", task consecutiveFailures " + std::to_string(p.task.consecutiveFailures) +
+                          ", channel consecutiveFailures " + std::to_string(p.channel.consecutiveFailures) +
+                          ", suppressed " + std::to_string(p.channel.failuresSuppressed));
     }
     pass("target exit", "exit code 7 reported, point stopped after 5 failures, consumers told once");
-
-    (void)session.value()->stop();
     ::CloseHandle(inWrite);
     ::CloseHandle(outRead);
     ::CloseHandle(child.hProcess);
