@@ -10,6 +10,7 @@ Statistics are kept for every call.
 | Dependency | Kind | Notes |
 |---|---|---|
 | `dai_common` | header-only | `Result<T>`, `Error`; adds `MemoryInaccessible`, `PartialRead`, `ValidationFailed` |
+| `dai_common_win32` | header-only, private | Win32 error-message helpers shared with Modules A and B |
 | `kernel32.lib` | Windows SDK | `ReadProcessMemory`, `GetExitCodeProcess`, `GetSystemInfo`; linked by default |
 | `dai_test_support` | tests only | `TestTargetLayout.h` (expected values), `TestHarness.h` |
 
@@ -112,5 +113,6 @@ call `MemoryReader`.
    `dai::memory::enumerateRegions(...)` and `MemoryRegion::isReadable()` to
    choose what to read. Pass `region.baseAddress` and `region.size` to
    `readBytes` (sizes up to `maxReadSize`).
-4. `src/Win32Support.h` is a deliberate copy of the A/B private helpers; merge
-   them when the unified library is assembled.
+4. The generic Win32 error helpers come from `dai_common_win32`
+   (`common/win32/include/dai/common/win32/SystemError.h`), shared with the
+   other Windows-facing modules since Module G; `src/Win32Support.h` imports them.

@@ -21,3 +21,9 @@ target_compile_definitions(dai_common INTERFACE
 if(MSVC)
     target_compile_options(dai_common INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus)
 endif()
+
+# dai_common_win32: Win32 error helpers shared privately by Modules A-C
+# (SystemError.h). Implementation detail; not part of the public API.
+add_library(dai_common_win32 INTERFACE)
+target_include_directories(dai_common_win32 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/win32/include)
+target_link_libraries(dai_common_win32 INTERFACE dai_common)

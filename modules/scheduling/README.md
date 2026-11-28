@@ -116,7 +116,7 @@ task function return `InvalidState`; use `requestStop()` there.
 - **The destructor joins the worker.** Never destroy a `PeriodicTask` from
   inside its own task function.
 
-## Known follow-up: repeated failures
+## Repeated failures
 
 A task keeps running after its target exits, so every run fails the same way.
 In the pipeline test that was 5 to 10 `ProcessTerminated` runs. That's
@@ -127,9 +127,12 @@ Today this is contained in two places:
 - The producer can stop on `ChannelStatus::consecutiveFailures`, as the
   pipeline test does after 10 failures.
 
-A scheduler-level policy is still open, for example
-`TaskConfig::maxConsecutiveFailures` (stop automatically) or a failure
-backoff (longer intervals while failing).
+Since Module G this is handled for the full pipeline:
+`AcquisitionSession` stops a point and closes its channel after
+`SessionConfig::maxConsecutiveFailures` failed runs in a row (default 10).
+`PeriodicTask` itself remains policy-free. A scheduler-level option, such as
+a failure backoff that lengthens intervals while failing, can be added if a
+non-session user needs it.
 
 ## Integration instructions
 

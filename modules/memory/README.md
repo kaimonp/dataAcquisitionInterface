@@ -14,6 +14,7 @@ Module B only describes memory; it never reads or writes memory contents.
 | Dependency | Kind | Notes |
 |---|---|---|
 | `dai_common` | header-only | `Result<T>`, `Error`, `ErrorCode` (adds `InvalidAddress`, `LimitExceeded`) |
+| `dai_common_win32` | header-only, private | Win32 error-message helpers shared with Modules A and C |
 | `kernel32.lib` | Windows SDK | `VirtualQueryEx`, `GetSystemInfo`, `GetExitCodeProcess`; linked by default |
 | `dai_test_target_layout` | tests only | Expected layout shared with `TestTarget.exe` |
 
@@ -112,6 +113,6 @@ for (const auto& region : *regions) {
    preprocessor definitions from `common/CMakeLists.txt`.
 3. Pass `ProcessConnection::nativeHandle()` from a connection opened with
    `ProcessAccess::Inspect`.
-4. `src/Win32Support.h` is a deliberate copy of Module A's private helper, so
-   each module builds on its own. Merge the two when the unified library is
-   assembled.
+4. The generic Win32 error helpers come from `dai_common_win32`
+   (`common/win32/include/dai/common/win32/SystemError.h`), shared with the
+   other Windows-facing modules since Module G; `src/Win32Support.h` imports them.

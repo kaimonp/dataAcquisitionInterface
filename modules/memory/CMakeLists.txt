@@ -35,7 +35,7 @@ target_include_directories(dai_memory
 )
 # No dependency on Module A: functions take a borrowed process handle.
 # All Win32 APIs used live in kernel32, which MSVC links by default.
-target_link_libraries(dai_memory PUBLIC dai_common)
+target_link_libraries(dai_memory PUBLIC dai_common PRIVATE dai_common_win32)
 
 add_executable(MemoryModuleTests tests/MemoryModuleTests.cpp)
 target_link_libraries(MemoryModuleTests PRIVATE dai_memory dai_test_support)

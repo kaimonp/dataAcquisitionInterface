@@ -38,7 +38,7 @@ target_include_directories(dai_process
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 # All Win32 APIs used live in kernel32, which MSVC links by default.
-target_link_libraries(dai_process PUBLIC dai_common)
+target_link_libraries(dai_process PUBLIC dai_common PRIVATE dai_common_win32)
 
 add_executable(ProcessModuleTests tests/ProcessModuleTests.cpp)
 target_link_libraries(ProcessModuleTests PRIVATE dai_process)

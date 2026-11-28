@@ -9,6 +9,7 @@ running.
 | Dependency | Kind | Notes |
 |---|---|---|
 | `dai_common` (`common/include/dai/common/Result.h`) | header-only | `Result<T>`, `Error`, `ErrorCode`, plus shared compile settings |
+| `dai_common_win32` | header-only, private | Win32 error-message helpers shared with Modules B and C |
 | `kernel32.lib` | Windows SDK | Linked by default by MSVC. No other libraries. |
 | Windows 10 1709 or later | runtime | Needed for `IsWow64Process2` |
 

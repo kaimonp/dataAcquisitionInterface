@@ -33,7 +33,7 @@ target_include_directories(dai_acquisition
 )
 # No dependency on Modules A or B: the reader takes a borrowed process handle.
 # All Win32 APIs used live in kernel32, which MSVC links by default.
-target_link_libraries(dai_acquisition PUBLIC dai_common)
+target_link_libraries(dai_acquisition PUBLIC dai_common PRIVATE dai_common_win32)
 
 add_executable(AcquisitionModuleTests tests/AcquisitionModuleTests.cpp)
 target_link_libraries(AcquisitionModuleTests PRIVATE dai_acquisition dai_test_support)

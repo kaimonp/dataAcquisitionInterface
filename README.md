@@ -1,8 +1,11 @@
 # DataAcquisitionInterface
 
 A modular C++17 library for acquiring and inspecting data from authorized
-Windows x64 processes. Each module is developed and tested on its own; a unified
-library is assembled only after every module passes its tests.
+Windows x64 processes. Each module is developed and tested on its own; the
+unified library `dai.lib` (Module G) is assembled from the tested modules.
+
+**Quick start:** `#include "dai/dai.h"`, link `dai.lib` + `winmm.lib`, and see
+`library/README.md` (AcquisitionSession, install, example).
 
 | Module | Status |
 |---|---|
@@ -12,7 +15,8 @@ library is assembled only after every module passes its tests.
 | D: Data Interpretation (`modules/interpretation`) | 16/16 tests pass |
 | K: Test Harness (`testing/harness`) | 11/11 self-tests + 14/14 pipeline tests pass |
 | E: Acquisition Scheduling (`modules/scheduling`) | 18/18 tests pass |
-| F: Data Transport (`modules/transport`) | 13/13 tests pass; awaiting review |
+| F: Data Transport (`modules/transport`) | 13/13 tests pass |
+| G: Unified library (`library`) | 8/8 tests pass; awaiting review |
 
 ## Layout
 
@@ -20,6 +24,7 @@ library is assembled only after every module passes its tests.
 CMakeLists.txt            Root build (all modules)
 CMakePresets.json         VS2022 x64 presets
 common/                   dai_common: header-only Result<T>/Error + shared build settings
+  win32/                  dai_common_win32: Win32 error helpers shared privately by A-C
 testing/harness/          Module K (see testing/harness/README.md)
   target/                 TestTarget.exe: controlled process used by every test suite
   include/dai/testing/    TestTargetLayout.h, TestStructures.h, TestLayouts.h (expected results)
@@ -40,6 +45,9 @@ modules/scheduling/       Module E (see modules/scheduling/README.md)
   tests/                  SchedulingModuleTests.exe
 modules/transport/        Module F (see modules/transport/README.md), header-only
   tests/                  TransportModuleTests.exe
+library/                  Module G: dai.lib, dai/dai.h, AcquisitionSession (see library/README.md)
+  examples/               MonitorTelemetry.exe
+  tests/                  UnifiedLibraryTests.exe
 ```
 
 ## Visual Studio 2022 setup
@@ -261,7 +269,7 @@ contents are exact.
 ```powershell
 build\vs2022-x64\bin\Debug\HarnessSelfTests.exe   # 11 tests: the target and harness themselves
 build\vs2022-x64\bin\Debug\PipelineTests.exe      # 14 tests: A -> B -> C -> D -> E -> F on a live target
-ctest --preset debug                                 # all 8 suites
+ctest --preset debug                                 # all 9 suites
 ```
 
 The self-tests check the target's layout, contents, protocol, error replies,
@@ -341,3 +349,21 @@ Full pipeline tests:
 |---|---|
 | Transport.FullPipelineToConsumers | E schedules C+D every 2 ms; torn samples retried before publishing; 4 consumer threads each receive all 200 snapshots with no torn data, increasing sequences, ordered times and non-decreasing ticks |
 | Transport.ConsumersWhenTargetStops | Target killed: 10 failed runs give 1 failure snapshot + 9 suppressed; the producer closes the channel; the consumer sees the failure then ChannelClosed; the last good value stays available and becomes Stale |
+
+## Module G test procedure
+
+Run `build\vs2022-x64\bin\Debug\UnifiedLibraryTests.exe`. Expected:
+`8 tests run, 8 passed, 0 failed`. This executable links only `dai.lib`.
+`ctest --preset debug` runs all 9 suites (A-G, the harness and the pipeline).
+
+Manual check with the example program:
+1. `build\vs2022-x64\bin\Release\TestTarget.exe --serve --exit-after-ms 0`.
+   Note `pid=` and the `STRUCT Telemetry 0x...` address, then type `live start 10`.
+2. In another window, run
+   `build\vs2022-x64\bin\Release\MonitorTelemetry.exe <pid> <address> 3000 100`.
+   It prints `#n tick=... value=...` lines.
+3. Type `kill 3` in the TestTarget window. The monitor prints one `FAILED:
+   ProcessTerminated` snapshot, then `channel closed`, then
+   `process: Terminated (exit code 3)` and `stopped by failures=yes`.
+
+Details: `library/README.md`.
