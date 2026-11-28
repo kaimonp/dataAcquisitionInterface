@@ -9,7 +9,8 @@ System libs   kernel32.lib (default), winmm.lib
 
 Compatibility
   - Link with the MSVC toolset above or newer (Visual Studio 2022). A static
-    library cannot be linked by an older toolset than the one that built it.
+    library cannot be linked by an older toolset than the one that built it;
+    find_package(dai) and dai/dai.h stop an older toolset with a clear error.
   - Use dai.lib for Release (/MD) and daid.lib for Debug (/MDd) builds; the
     CRT and iterator-debug settings must match. find_package(dai) selects the
     right one automatically.

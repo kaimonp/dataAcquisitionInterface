@@ -26,6 +26,7 @@
 // returned channels directly (see SnapshotChannel for its guarantees).
 #pragma once
 
+#include "dai/BuildConfig.h"
 #include "dai/acquisition/AcquisitionTypes.h"
 #include "dai/common/Result.h"
 #include "dai/interpretation/StructLayout.h"

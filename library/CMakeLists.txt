@@ -68,7 +68,12 @@ add_library(dai::dai ALIAS dai)
 set_target_properties(dai PROPERTIES OUTPUT_NAME dai DEBUG_POSTFIX d
                       MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
 
-set(DAI_PUBLIC_INCLUDE_DIRS ${DAI_ROOT}/common/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Generated dai/BuildConfig.h: records the compiler that built the library so
+# an older (incompatible) toolset fails with a clear message, not link errors.
+set(DAI_GENERATED_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+configure_file(${DAI_ROOT}/cmake/BuildConfig.h.in ${DAI_GENERATED_INCLUDE_DIR}/dai/BuildConfig.h @ONLY)
+
+set(DAI_PUBLIC_INCLUDE_DIRS ${DAI_ROOT}/common/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${DAI_GENERATED_INCLUDE_DIR})
 foreach(module IN LISTS DAI_MODULES)
     list(APPEND DAI_PUBLIC_INCLUDE_DIRS ${DAI_ROOT}/modules/${module}/include)
 endforeach()
@@ -137,7 +142,8 @@ target_link_libraries(MonitorTelemetry PRIVATE dai)
 include(CMakePackageConfigHelpers)
 
 install(TARGETS dai EXPORT daiTargets ARCHIVE DESTINATION lib)
-install(DIRECTORY ${DAI_ROOT}/common/include/ ${CMAKE_CURRENT_SOURCE_DIR}/include/ DESTINATION include)
+install(DIRECTORY ${DAI_ROOT}/common/include/ ${CMAKE_CURRENT_SOURCE_DIR}/include/ ${DAI_GENERATED_INCLUDE_DIR}/
+        DESTINATION include)
 foreach(module IN LISTS DAI_MODULES)
     install(DIRECTORY ${DAI_ROOT}/modules/${module}/include/ DESTINATION include)
 endforeach()

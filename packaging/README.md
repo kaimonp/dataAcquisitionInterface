@@ -9,7 +9,7 @@ consumers.
 
 | Path | What |
 |---|---|
-| `include/dai/` | 26 public headers. `dai/dai.h` includes them all |
+| `include/dai/` | 27 public headers. `dai/dai.h` includes them all; `dai/BuildConfig.h` records the build compiler |
 | `lib/dai.lib` | Release build (`/MD`) |
 | `lib/daid.lib` | Debug build (`/MDd`) |
 | `lib/cmake/dai/` | CMake package: `find_package(dai)` |
@@ -49,7 +49,21 @@ module READMEs.
 ## Requirements and compatibility
 
 - **Platform and toolset.** Windows 10 1709+ x64. Build with MSVC from Visual
-  Studio 2022, using the toolset listed in `BUILDINFO.txt` or newer.
+  Studio 2022, using **the toolset listed in `BUILDINFO.txt` or newer**. A
+  static library cannot be linked by an older toolset; that fails with
+  unresolved symbols such as `_Cnd_timedwait_for_unchecked`. dai stops it
+  earlier with a clear message:
+  - CMake: `find_package(dai)` reports the required toolset.
+  - Plain projects: `dai/dai.h` gives a compile-time `#error`.
+
+  If Visual Studio has the newer toolset installed but uses an older one by
+  default (for example, an older side-by-side toolset component is
+  installed), select the newer one:
+  - Visual Studio: *Project Properties → General → MSVC Toolset Version*.
+  - Command line: run `vcvarsall.bat x64 -vcvars_ver=14.44`, then
+    `cmake -G Ninja` or `-G "NMake Makefiles"`.
+  - Or remove the older side-by-side toolset component in the Visual Studio
+    Installer.
 - **No special settings.** The public headers need no `<windows.h>` and no
   preprocessor definitions. They work after `<windows.h>`, with or without
   `NOMINMAX`, `WIN32_LEAN_AND_MEAN` and `UNICODE`; every release build checks

@@ -40,7 +40,8 @@ foreach ($config in "Debug", "Release") {
 # ---- exactly the documented contents
 $required = @(
     "README.md", "BUILDINFO.txt",
-    "include/dai/dai.h", "include/dai/Version.h", "include/dai/AcquisitionSession.h", "include/dai/common/Result.h",
+    "include/dai/dai.h", "include/dai/Version.h", "include/dai/BuildConfig.h", "include/dai/AcquisitionSession.h",
+    "include/dai/common/Result.h",
     "lib/dai.lib", "lib/daid.lib",
     "lib/cmake/dai/daiConfig.cmake", "lib/cmake/dai/daiConfigVersion.cmake", "lib/cmake/dai/daiTargets.cmake",
     "lib/cmake/dai/daiTargets-debug.cmake", "lib/cmake/dai/daiTargets-release.cmake"
@@ -49,7 +50,7 @@ foreach ($file in $required) {
     if (-not (Test-Path (Join-Path $staging $file))) { throw "package is missing $file" }
 }
 $headers = @(Get-ChildItem -Recurse -File (Join-Path $staging "include") -Filter *.h)
-if ($headers.Count -ne 26) { throw "expected 26 public headers, found $($headers.Count)" }
+if ($headers.Count -ne 27) { throw "expected 27 public headers, found $($headers.Count)" }
 $forbidden = Get-ChildItem -Recurse -File $staging | Where-Object {
     $_.Name -in @("SystemError.h", "Win32Support.h", "TestHarness.h", "TestTargetLayout.h", "TestStructures.h", "TestLayouts.h") -or
     $_.FullName -match '\\(src|tests|testing)\\'

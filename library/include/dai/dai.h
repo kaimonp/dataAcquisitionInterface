@@ -11,6 +11,7 @@
 // Individual headers can still be included on their own.
 #pragma once
 
+#include "dai/BuildConfig.h" // Stops older, link-incompatible MSVC toolsets with a clear error.
 #include "dai/Version.h"
 #include "dai/common/Result.h"
 

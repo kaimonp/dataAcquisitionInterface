@@ -14,7 +14,9 @@
 param(
     [Parameter(Mandatory = $true)] [string] $Zip,
     [Parameter(Mandatory = $true)] [string] $WorkDir,
-    [string] $CMake = "cmake"
+    [string] $CMake = "cmake",
+    # Optional MSVC toolset for the consumer, e.g. "v143,version=14.44"
+    [string] $Toolset = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -36,7 +38,9 @@ $package = (Get-ChildItem (Join-Path $WorkDir "package") -Directory | Select-Obj
 Write-Host "extracted to $package"
 
 $build = Join-Path $WorkDir "consumer-build"
-& $CMake -S (Join-Path $root "packaging/consumer-check") -B $build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$package"
+$toolsetArgs = @()
+if ($Toolset) { $toolsetArgs = @("-T", $Toolset) }
+& $CMake -S (Join-Path $root "packaging/consumer-check") -B $build -G "Visual Studio 17 2022" -A x64 @toolsetArgs "-DCMAKE_PREFIX_PATH=$package"
 if ($LASTEXITCODE -ne 0) { throw "consumer configure failed" }
 foreach ($config in "Debug", "Release") {
     & $CMake --build $build --config $config

@@ -50,6 +50,10 @@ authorized Windows x64 processes, packaged as `dai.lib` (Release) and
   no separate `.pdb`.
 - `BUILDINFO.txt` records the compiler and toolset. Link with that toolset
   or newer.
+- An older, link-incompatible MSVC toolset is stopped with a clear message
+  instead of unresolved-symbol link errors: `find_package(dai)` checks at
+  configure time, and the generated `dai/BuildConfig.h` (included by
+  `dai/dai.h`) raises a compile-time `#error`.
 - Verified by an independent application that uses only the package
   (`packaging/consumer-check`) in Debug and Release.
 

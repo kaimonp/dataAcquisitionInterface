@@ -1,0 +1,14 @@
+// BuildConfig.h - generated when dai is built. Do not edit.
+//
+// Records the compiler that built dai.lib / daid.lib. A static library can
+// only be linked by the same MSVC toolset or a newer one: an older toolset
+// fails at link time with unresolved standard-library symbols. This check
+// turns that into a clear error at compile time.
+#pragma once
+
+#define DAI_BUILD_MSC_VER @MSVC_VERSION@              // _MSC_VER of the compiler that built dai
+#define DAI_BUILD_COMPILER_VERSION "@CMAKE_CXX_COMPILER_VERSION@"
+
+#if defined(_MSC_VER) && _MSC_VER < DAI_BUILD_MSC_VER
+#error "dai was built with a newer MSVC toolset than the one compiling this file (see DAI_BUILD_MSC_VER / DAI_BUILD_COMPILER_VERSION in dai/BuildConfig.h). A static library needs the same or a newer toolset: update Visual Studio 2022, or select the newer installed toolset (Project Properties > General > MSVC Toolset Version, or vcvarsall.bat x64 -vcvars_ver=14.xx)."
+#endif
