@@ -535,7 +535,11 @@ void testSessionPublishOnlyChanges(TestContext& ctx, const TestEnvironment& env)
              " snapshot(s), " + std::to_string(steady.channel.confirmations) + " confirmations");
     CHECK(ctx, steady.task.runs >= atLeast(20));
     CHECK(ctx, steady.channel.latestSequence == 1u);         // One snapshot for unchanged data.
-    CHECK(ctx, steady.channel.confirmations + 1 == steady.task.successes);
+    // Task and channel counters are separate snapshots: a run in progress may
+    // already have confirmed (channel) before it is counted as a success
+    // (task). Allow exactly that one run; the exact check follows after stop().
+    CHECK(ctx, steady.channel.confirmations + 1 >= steady.task.successes);
+    CHECK(ctx, steady.channel.confirmations <= steady.task.successes);
     CHECK(ctx, latest.isValid() && matchesPlayer(latest.value()->at(7), 7)); // Valid...
     CHECK(ctx, channel.value()->freshness(latest) == dai::transport::Freshness::Fresh); // ...and Fresh.
     CHECK(ctx, latest.age() > milliseconds(250));
@@ -549,8 +553,13 @@ void testSessionPublishOnlyChanges(TestContext& ctx, const TestEnvironment& env)
     CHECK(ctx, next->value()->at(2).find("flags")->asUnsigned() == 0x7Fu);
     CHECK(ctx, matchesPlayer(next->value()->at(3), 3)); // Everything else unchanged.
 
-    // Acquisition stops: the unchanged data becomes Stale.
+    // Acquisition stops: nothing is in flight, so the counters must agree
+    // exactly - every successful run either published or confirmed.
     REQUIRE_OK(ctx, attached.value()->stop());
+    const dai::PointStatus stopped = attached.value()->status().points.front();
+    CHECK(ctx, stopped.channel.valuesPublished + stopped.channel.confirmations == stopped.task.successes);
+    CHECK(ctx, stopped.channel.valuesPublished == 2u);
+    // ...and the unchanged data becomes Stale.
     std::this_thread::sleep_for(milliseconds(80));
     CHECK(ctx, channel.value()->freshness(channel.value()->latest()) == dai::transport::Freshness::Stale);
 }

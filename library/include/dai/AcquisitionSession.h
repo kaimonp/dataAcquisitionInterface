@@ -89,6 +89,10 @@ struct SessionConfig {
     acquisition::ReaderConfig reader{};
 };
 
+// The task, channel and read figures are separate snapshots taken one after
+// the other. While a point is running they may differ by the one run in
+// progress (e.g. a confirmation already counted by the channel but not yet as
+// a task success). After stop() they agree exactly.
 struct PointStatus {
     std::string name;
     scheduling::TaskStatus task;
