@@ -1,4 +1,4 @@
-// PipelineTests.cpp - End-to-end tests: Modules A -> B -> C -> D against a live TestTarget.
+// PipelineTests.cpp - End-to-end tests: Modules A -> B -> C -> D (-> E) against a live TestTarget.
 //
 // The module tests validate each stage on its own; this suite validates the
 // complete acquisition-to-interpretation pipeline on a real process:
@@ -6,6 +6,7 @@
 //   B  locate and classify the memory region
 //   C  read the raw bytes
 //   D  interpret them with the documented layouts
+//   E  run the acquisition on a schedule (worker threads, intervals, exclusion)
 // Raw bytes are kept and checked separately from interpreted values, and every
 // failure is attributed to the stage that produced it.
 //
@@ -18,6 +19,8 @@
 #include "dai/memory/RegionInspector.h"
 #include "dai/process/ProcessConnection.h"
 #include "dai/process/ProcessEnumerator.h"
+#include "dai/scheduling/ExclusionGroup.h"
+#include "dai/scheduling/PeriodicTask.h"
 #include "dai/testing/TestHarness.h"
 #include "dai/testing/TestLayouts.h"
 #include "dai/testing/TestStructures.h"
@@ -28,7 +31,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -39,6 +45,7 @@ namespace dp = dai::process;
 namespace dm = dai::memory;
 namespace da = dai::acquisition;
 namespace di = dai::interpretation;
+namespace de = dai::scheduling;
 namespace ts = dai::testing::structures;
 
 namespace {
@@ -409,6 +416,180 @@ void testRepeatedAcquisitionStable(TestContext& ctx, const TestEnvironment& env)
              std::to_string(reader.statistics().totalReadTime.count() / 1000) + " us of read time");
 }
 
+// ---------------------------------------------------------------- scheduled acquisition (Module E)
+
+de::TaskConfig scheduled(const char* name, std::chrono::milliseconds interval) {
+    de::TaskConfig config;
+    config.name = name;
+    config.interval = interval;
+    config.highResolutionTimer = true;
+    return config;
+}
+
+struct ScheduledSample {
+    std::uint64_t sequence = 0;
+    de::Clock::time_point start;
+    bool consistent = false;
+    std::uint64_t tick = 0;
+};
+
+void testScheduledTelemetryAcquisition(TestContext& ctx, const TestEnvironment& env) {
+    START_PIPELINE(ctx, env, session, connection);
+    auto layout = layouts::telemetry();
+    REQUIRE_OK(ctx, layout);
+    const std::uint64_t address = session->structure("Telemetry").address;
+    TARGET_COMMAND(ctx, session, "live start 1", started);
+
+    da::MemoryReader reader{connection.nativeHandle()}; // Used only by the task's worker thread.
+    std::mutex samplesMutex;
+    std::vector<ScheduledSample> samples;
+    std::atomic<int> active{0};
+    std::atomic<int> maxActive{0};
+
+    de::PeriodicTask task{[&](const de::TaskContext& context) -> Result<void> {
+        maxActive = std::max(maxActive.load(), ++active);
+        const PipelineResult result = acquire(reader, layout.value(), address, 1, sizeof(ts::Telemetry));
+        --active;
+        if (!result.ok()) {
+            return *result.error; // Reported to the scheduler with its stage-specific code.
+        }
+        ts::Telemetry raw{};
+        std::memcpy(&raw, result.raw.data(), sizeof(raw));
+        std::lock_guard<std::mutex> lock(samplesMutex);
+        samples.push_back(ScheduledSample{context.sequence, context.startTime, ts::isConsistent(raw), raw.tick});
+        return {};
+    }};
+    de::TaskConfig config = scheduled("telemetry", std::chrono::milliseconds(5));
+    config.maxRuns = 60;
+    REQUIRE_OK(ctx, task.configure(config));
+    REQUIRE_OK(ctx, task.start());
+    REQUIRE_OK(ctx, task.waitForRuns(60, std::chrono::milliseconds(5000)));
+    TARGET_COMMAND(ctx, session, "live stop", stopped);
+
+    const de::TaskStatus status = task.status();
+    CHECK(ctx, status.state == de::TaskState::Completed);
+    CHECK(ctx, status.successes == 60u && status.failures == 0u);
+    CHECK(ctx, maxActive == 1);
+    CHECK(ctx, reader.statistics().readsComplete == 60u);
+
+    REQUIRE(ctx, samples.size() == 60u);
+    int consistent = 0;
+    int regressions = 0;
+    std::uint64_t lastTick = 0;
+    for (const ScheduledSample& sample : samples) {
+        if (sample.consistent) {
+            ++consistent;
+            regressions += sample.tick < lastTick ? 1 : 0;
+            lastTick = sample.tick;
+        }
+    }
+    const double period = std::chrono::duration<double, std::milli>(samples.back().start - samples.front().start).count() / 59.0;
+    ctx.note(std::to_string(consistent) + "/60 consistent samples, ticks " + std::to_string(samples.front().tick) +
+             " -> " + std::to_string(lastTick) + ", mean period " + std::to_string(period) + " ms");
+    CHECK(ctx, consistent >= 50);
+    CHECK(ctx, regressions == 0);
+    CHECK(ctx, lastTick > samples.front().tick); // The schedule observed the target advancing.
+    CHECK(ctx, period > 4.0 && period < 6.5);
+}
+
+void testScheduledAcquisitionTargetExit(TestContext& ctx, const TestEnvironment& env) {
+    START_PIPELINE(ctx, env, session, connection);
+    const std::uint64_t values = session->block("values").base;
+    da::MemoryReader reader{connection.nativeHandle()};
+
+    de::PeriodicTask task{[&](const de::TaskContext&) -> Result<void> {
+        auto value = reader.read<std::uint32_t>(values + layout::values::kU32Offset);
+        if (!value) {
+            return value.error();
+        }
+        return value.value() == layout::values::kU32 ? Result<void>{}
+                                                     : Result<void>{makeError(ErrorCode::ValidationFailed, "wrong value")};
+    }};
+    REQUIRE_OK(ctx, task.configure(scheduled("values", std::chrono::milliseconds(5))));
+    REQUIRE_OK(ctx, task.start());
+    REQUIRE_OK(ctx, task.waitForRuns(10, std::chrono::milliseconds(5000)));
+    CHECK(ctx, task.status().failures == 0u);
+
+    TARGET_COMMAND(ctx, session, "kill 4", killed);
+    REQUIRE(ctx, session->waitForExit(5000));
+    const std::uint64_t runsAtExit = task.status().runs;
+    REQUIRE_OK(ctx, task.waitForRuns(runsAtExit + 5, std::chrono::milliseconds(5000))); // The schedule keeps going.
+    REQUIRE_OK(ctx, task.stop(std::chrono::milliseconds(1000)));
+
+    const de::TaskStatus status = task.status();
+    ctx.note(std::to_string(status.successes) + " successful runs, then " + std::to_string(status.failures) +
+             " failed runs after the target was killed");
+    CHECK(ctx, status.failures >= 5u);
+    REQUIRE(ctx, status.lastError.has_value());
+    CHECK(ctx, status.lastError->code == ErrorCode::ProcessTerminated);
+    CHECK(ctx, status.state == de::TaskState::Stopped);
+
+    // Module A agrees about why.
+    REQUIRE_OK(ctx, connection.waitForExit(std::chrono::milliseconds(1000)));
+    CHECK(ctx, connection.status().exitCode == 4u);
+}
+
+void testSharedReaderWithExclusion(TestContext& ctx, const TestEnvironment& env) {
+    START_PIPELINE(ctx, env, session, connection);
+    auto playerLayout = layouts::player();
+    auto telemetryLayout = layouts::telemetry();
+    REQUIRE_OK(ctx, playerLayout);
+    REQUIRE_OK(ctx, telemetryLayout);
+    const TargetStruct players = session->structure("PlayerRecord");
+    const std::uint64_t telemetry = session->structure("Telemetry").address;
+    TARGET_COMMAND(ctx, session, "live start 1", started);
+
+    // One MemoryReader (not thread-safe) shared by two tasks on two worker
+    // threads; the exclusion group serializes them.
+    da::MemoryReader reader{connection.nativeHandle()};
+    auto group = std::make_shared<de::ExclusionGroup>("shared reader");
+    std::atomic<int> inReader{0};
+    std::atomic<int> overlaps{0};
+    const auto guarded = [&](auto&& body) -> Result<void> {
+        overlaps += ++inReader > 1 ? 1 : 0;
+        Result<void> result = body();
+        --inReader;
+        return result;
+    };
+
+    de::PeriodicTask playerTask{[&](const de::TaskContext&) {
+        return guarded([&]() -> Result<void> {
+            const PipelineResult r = acquire(reader, playerLayout.value(), players.address, players.count, players.stride);
+            return r.ok() ? Result<void>{} : Result<void>{*r.error};
+        });
+    }};
+    de::PeriodicTask telemetryTask{[&](const de::TaskContext&) {
+        return guarded([&]() -> Result<void> {
+            const PipelineResult r = acquire(reader, telemetryLayout.value(), telemetry, 1, sizeof(ts::Telemetry));
+            return r.ok() ? Result<void>{} : Result<void>{*r.error};
+        });
+    }};
+    de::TaskConfig playerConfig = scheduled("players", std::chrono::milliseconds(3));
+    de::TaskConfig telemetryConfig = scheduled("telemetry", std::chrono::milliseconds(2));
+    playerConfig.exclusion = group;
+    telemetryConfig.exclusion = group;
+    REQUIRE_OK(ctx, playerTask.configure(playerConfig));
+    REQUIRE_OK(ctx, telemetryTask.configure(telemetryConfig));
+    REQUIRE_OK(ctx, playerTask.start());
+    REQUIRE_OK(ctx, telemetryTask.start());
+    REQUIRE_OK(ctx, playerTask.waitForRuns(50, std::chrono::milliseconds(5000)));
+    REQUIRE_OK(ctx, telemetryTask.waitForRuns(50, std::chrono::milliseconds(5000)));
+    REQUIRE_OK(ctx, playerTask.stop(std::chrono::milliseconds(1000)));
+    REQUIRE_OK(ctx, telemetryTask.stop(std::chrono::milliseconds(1000)));
+    TARGET_COMMAND(ctx, session, "live stop", stopped);
+
+    const de::TaskStatus p = playerTask.status();
+    const de::TaskStatus t = telemetryTask.status();
+    CHECK(ctx, overlaps == 0);
+    CHECK(ctx, p.failures == 0u && t.failures == 0u);
+    // The shared reader's counters are exact: no lost updates from concurrent use.
+    CHECK(ctx, reader.statistics().readsAttempted == p.runs + t.runs);
+    CHECK(ctx, reader.statistics().readsComplete == p.runs + t.runs);
+    CHECK(ctx, reader.statistics().bytesRead ==
+                   p.runs * players.count * players.stride + t.runs * sizeof(ts::Telemetry));
+    ctx.note(std::to_string(p.runs) + " player and " + std::to_string(t.runs) + " telemetry acquisitions through one reader");
+}
+
 const TestCase kTests[] = {
     {"Pipeline.DiscoverConnectInspect", testDiscoverConnectInspect},
     {"Pipeline.PlayersEndToEnd", testPlayersEndToEnd},
@@ -419,11 +600,14 @@ const TestCase kTests[] = {
     {"Pipeline.LiveTelemetryUnderUpdates", testLiveTelemetryUnderUpdates},
     {"Pipeline.TerminationAcrossModules", testTerminationAcrossModules},
     {"Pipeline.RepeatedAcquisitionStable", testRepeatedAcquisitionStable},
+    {"Scheduled.TelemetryAcquisition", testScheduledTelemetryAcquisition},
+    {"Scheduled.TargetExitDuringSchedule", testScheduledAcquisitionTargetExit},
+    {"Scheduled.SharedReaderWithExclusion", testSharedReaderWithExclusion},
 };
 
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
-    return runTests("DAI pipeline integration tests (A -> B -> C -> D)", std::begin(kTests), std::end(kTests), argc,
+    return runTests("DAI pipeline integration tests (A -> B -> C -> D -> E)", std::begin(kTests), std::end(kTests), argc,
                     argv);
 }

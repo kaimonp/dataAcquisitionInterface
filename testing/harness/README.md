@@ -12,7 +12,7 @@ together. All of it is test code; no module library links it.
 | `include/dai/testing/TestHarness.h` | `TestContext`, `CHECK`/`REQUIRE`/`REQUIRE_OK`/`REQUIRE_ERROR`, `runTests`, `TargetSession`, `START_TARGET`, `TARGET_COMMAND` |
 | `include/dai/testing/TestLayouts.h` | Module D layouts for the documented structures (needs `dai_interpretation`) |
 | `tests/HarnessSelfTests.cpp` | Checks the target and the harness themselves, using raw `ReadProcessMemory` and no DAI module |
-| `../integration/PipelineTests.cpp` | End-to-end A → B → C → D tests on a live target |
+| `../integration/PipelineTests.cpp` | End-to-end A → B → C → D → E tests on a live target |
 
 CMake target: `dai_test_support` (header-only interface library). TestTarget
 links `winmm` for `timeBeginPeriod`.
@@ -110,7 +110,7 @@ ScopedHandle handle = session->open(kInspectAccess);
 
 ```powershell
 build\vs2022-x64\bin\Debug\HarnessSelfTests.exe   # 11 tests
-build\vs2022-x64\bin\Debug\PipelineTests.exe      # 9 tests
+build\vs2022-x64\bin\Debug\PipelineTests.exe      # 12 tests
 ```
 
 | Self-test | Verifies |
@@ -138,3 +138,6 @@ build\vs2022-x64\bin\Debug\PipelineTests.exe      # 9 tests
 | LiveTelemetryUnderUpdates | 500 acquisitions while the target updates; raw and interpreted views agree; torn snapshots detected; ticks never go backwards |
 | TerminationAcrossModules | `kill 3` → A reports Terminated with exit code 3; B and C report ProcessTerminated |
 | RepeatedAcquisitionStable | 200 end-to-end acquisitions, all identical; no handle leak |
+| Scheduled.TelemetryAcquisition | E schedules C+D every 5 ms against live telemetry |
+| Scheduled.TargetExitDuringSchedule | Target killed while scheduled: ProcessTerminated per run, clean stop |
+| Scheduled.SharedReaderWithExclusion | Two scheduled tasks share one reader safely through an ExclusionGroup |

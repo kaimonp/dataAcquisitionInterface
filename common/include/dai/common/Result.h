@@ -42,6 +42,10 @@ enum class ErrorCode : std::uint32_t {
     InvalidLayout,         // A structure layout / field descriptor is inconsistent.
     OutOfBounds,           // Interpretation would access bytes outside the supplied buffer.
     MalformedData,         // Bytes are present but violate the layout's rules or constraints.
+    // Added for Module E (acquisition scheduling).
+    InvalidState,          // Operation not allowed in the object's current state.
+    Cancelled,             // Work stopped because cancellation was requested.
+    TaskFailed,            // A scheduled task threw an exception.
 };
 
 constexpr const char* toString(ErrorCode code) noexcept {
@@ -64,6 +68,9 @@ constexpr const char* toString(ErrorCode code) noexcept {
     case ErrorCode::InvalidLayout: return "InvalidLayout";
     case ErrorCode::OutOfBounds: return "OutOfBounds";
     case ErrorCode::MalformedData: return "MalformedData";
+    case ErrorCode::InvalidState: return "InvalidState";
+    case ErrorCode::Cancelled: return "Cancelled";
+    case ErrorCode::TaskFailed: return "TaskFailed";
     }
     return "Unknown";
 }

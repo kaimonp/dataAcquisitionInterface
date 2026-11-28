@@ -9,9 +9,9 @@ library is assembled only after every module passes its tests.
 | A: Process Management (`modules/process`) | 19/19 tests pass; interfaces frozen |
 | B: Memory Region Inspection (`modules/memory`) | 18/18 tests pass |
 | C: Memory Acquisition (`modules/acquisition`) | 21/21 tests pass |
-| D: Data Interpretation (`modules/interpretation`) | 16/16 tests pass; awaiting review |
-| K: Test Harness (`testing/harness`) | 11/11 self-tests + 9/9 pipeline tests pass; awaiting review |
-| E: Acquisition Scheduling | Not started |
+| D: Data Interpretation (`modules/interpretation`) | 16/16 tests pass |
+| K: Test Harness (`testing/harness`) | 11/11 self-tests + 12/12 pipeline tests pass |
+| E: Acquisition Scheduling (`modules/scheduling`) | 18/18 tests pass; awaiting review |
 | F: Data Transport | Not started |
 
 ## Layout
@@ -25,7 +25,7 @@ testing/harness/          Module K (see testing/harness/README.md)
   include/dai/testing/    TestTargetLayout.h, TestStructures.h, TestLayouts.h (expected results)
                           TestHarness.h: test framework + TargetSession (tests only)
   tests/                  HarnessSelfTests.exe
-testing/integration/      PipelineTests.exe: A -> B -> C -> D on a live target
+testing/integration/      PipelineTests.exe: A -> B -> C -> D -> E on a live target
 modules/process/          Module A (see modules/process/README.md)
   include/dai/process/    Public headers
   src/                    Implementation + private Win32 helpers
@@ -36,6 +36,8 @@ modules/acquisition/      Module C (see modules/acquisition/README.md)
   tests/                  AcquisitionModuleTests.exe
 modules/interpretation/   Module D (see modules/interpretation/README.md)
   tests/                  InterpretationModuleTests.exe
+modules/scheduling/       Module E (see modules/scheduling/README.md)
+  tests/                  SchedulingModuleTests.exe
 ```
 
 ## Visual Studio 2022 setup
@@ -256,8 +258,8 @@ contents are exact.
 
 ```powershell
 build\vs2022-x64\bin\Debug\HarnessSelfTests.exe   # 11 tests: the target and harness themselves
-build\vs2022-x64\bin\Debug\PipelineTests.exe      # 9 tests: A -> B -> C -> D on a live target
-ctest --preset debug                                 # all 6 suites
+build\vs2022-x64\bin\Debug\PipelineTests.exe      # 12 tests: A -> B -> C -> D -> E on a live target
+ctest --preset debug                                 # all 7 suites
 ```
 
 The self-tests check the target's layout, contents, protocol, error replies,
@@ -265,3 +267,45 @@ live telemetry and lifecycle using raw `ReadProcessMemory`, independent of
 every DAI module. The pipeline tests run the complete acquisition-to-
 interpretation path on a real process and check which stage reports each
 failure. Details: `testing/harness/README.md`.
+
+## Module E test procedure
+
+Run `build\vs2022-x64\bin\Debug\SchedulingModuleTests.exe`. Expected:
+`18 tests run, 18 passed, 0 failed`. No target process is needed; the
+scheduled acquisition of live target data is covered by `PipelineTests.exe`
+(`Scheduled.*`).
+
+The policy arithmetic is tested exactly through the pure planner. Threaded
+behavior is tested on real worker threads: the guarantees (no overlap, exact
+grid, ordering) are checked strictly, while timing tolerances are wide enough
+for a loaded machine. Every suite passed 5 sequential and 3 parallel
+(`ctest -j 8`) Release runs.
+
+| Test | Verifies | Expected |
+|---|---|---|
+| Planner.FixedRate | On time, exactly on a slot, overruns, later slots, early manual run, non-integral interval, a slot missed by 100 ns | Exact next time, slot index and skipped count |
+| Planner.FixedDelay | Next run after a short and a long run | `finish + interval`, nothing skipped |
+| Config.ValidationAndStates | Missing function, zero, negative or unknown values; start/trigger/configure in the wrong state | InvalidArgument / InvalidState; stop wakes a waiting worker at once |
+| Interval.FixedRateAccuracy | 15 runs at 20 ms | Scheduled times exactly on the grid; mean period 18-22 ms; lateness < 15 ms; Completed |
+| Interval.TimestampsAndSequence | 30 runs | Contiguous sequence; scheduled ≤ start ≤ finish; wall clock inside the test window; lastRun matches |
+| Interval.FixedDelaySpacing | 15 ms task, 10 ms delay | ≥ 9 ms from every finish to the next start; nothing skipped |
+| Interval.ChangeWhileRunning | 100 ms changed to 5 ms mid-wait | Next 10 runs within 90 ms on an exact 5 ms grid |
+| Overlap.WithinTask | 23 ms runs at a 5 ms interval, plus triggers | Never more than one active; scheduled runs on the grid; slots skipped |
+| Overlap.ExclusionGroup | Two tasks without a group (control) and with one | Without: they overlap (independent threads). With: never overlap; wait time reported |
+| Cancel.Cooperative | Stop during a cancellable run; token behavior | Stop in < 200 ms; counted as cancelled, not failed |
+| Cancel.StopTimeout | Task ignores its token | `stop(50 ms)` gives Timeout and Stopping; restart refused; `stop()` then succeeds |
+| Cancel.ControlFromInsideTask | stop/start called from the task | InvalidState; requestStop works |
+| Errors.FailuresRecorded | Errors and an exception in some runs | Exact success/failure counts; schedule continues; TaskFailed keeps the exception text |
+| Trigger.ManualRunsCoalesce | 6 trigger requests around a 20 ms run | 3 runs, all manual, never overlapping; trigger after stop refused |
+| Sync.CompletionAndWaiting | maxRuns, waiting before start, waiting beyond completion, timeout | Completed; InvalidState / Timeout as documented |
+| Sync.RestartContinuesSequence | Stop, change interval, restart | Sequence numbers keep counting; statistics cumulative |
+| Sync.StatusSnapshotsUnderLoad | 4 threads reading status() during 1 ms runs | Every snapshot internally consistent |
+| Cleanup.DestructorStopsWorker | Destroying a running task | Worker stopped and joined; no runs afterwards |
+
+Scheduled pipeline tests (`PipelineTests.exe --filter Scheduled`):
+
+| Test | Verifies |
+|---|---|
+| Scheduled.TelemetryAcquisition | 60 runs of C+D at 5 ms while the target updates: no failures, no overlap, ticks never go backwards, mean period 4 to 6.5 ms |
+| Scheduled.TargetExitDuringSchedule | Target killed mid-schedule: runs keep going, fail with ProcessTerminated, and stop cleanly; A reports exit code 4 |
+| Scheduled.SharedReaderWithExclusion | Two tasks share one MemoryReader through an ExclusionGroup: no overlap, reader counters exact |
